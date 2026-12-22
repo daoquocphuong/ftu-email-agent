@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Email · Bàn công việc</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header><div class="top"><strong>Agent Email</strong><span>Thư giả lập · Chế độ demo</span></div></header>
+<main>
+  <section class="intro">
+    <h1>Bàn công việc</h1>
+    <p>Rà thư mẫu, xem đầu việc và chọn Agent để chuẩn bị bản nháp.</p>
+    <button id="scan" class="primary">Quét thư mẫu</button>
+    <p id="status" role="status"></p>
+  </section>
+  <section id="workspace" hidden aria-label="Kết quả rà soát">
+    <div class="toolbar"><h2>Việc cần làm</h2><label>Agent <select id="filter"></select></label></div>
+    <p id="summary"></p>
+    <div id="tasks" class="tasks"></div>
+    <details id="notices"><summary>Thư chỉ để biết</summary><ul id="notice-list"></ul></details>
+  </section>
+</main>
+<dialog id="detail" aria-labelledby="detail-title">
+  <form method="dialog"><button aria-label="Đóng" class="close">Đóng</button></form>
+  <h2 id="detail-title"></h2><div id="detail-content"></div>
+</dialog>
+</body>
+</html>
