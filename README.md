@@ -1,17 +1,66 @@
-# Agent Email FTU
+# FTU Email AI Agent — Hệ thống Multi-Agent Xử lý Email Đại học Ngoại thương
 
-Bản thử dùng năm email giả lập. Giao diện hiển thị bảng việc, thư nguồn và bản nháp dựng sẵn cho năm Agent chuyên trách. Workflow GitHub Actions chạy mô hình thật trên nội dung thư giả lập.
+Ứng dụng Web AI Agent chuyên đọc email `@ftu.edu.vn`, phân tích tự động công việc & hạn chót (deadline), **tự sinh các Sub-Agent chuyên trách** để hoàn thành từng tác vụ con, và trang bị **Cổng Phê duyệt Dữ liệu Cá nhân (Human-in-the-Loop — HITL)** bảo vệ tuyệt đối thông tin nhạy cảm của sinh viên/giảng viên FTU.
 
-## Mở giao diện
+## Tính năng chính
 
-Chạy `python3 -m http.server 8000` ở thư mục dự án rồi mở http://localhost:8000. Chọn **Quét thư mẫu**, mở thư nguồn hoặc chọn **Chạy Agent mẫu**.
+1. **Đọc & Nạp Email FTU linh hoạt (3 cách):**
+   - **Gmail OAuth 2.0 trực tiếp trên trình duyệt** (Email `@ftu.edu.vn` chạy trên Google Workspace — hoạt động ngay trên GitHub Pages mà không cần server!).
+   - **Nhập trực tiếp hoặc tải tệp `.EML`** tải xuống từ Gmail.
+   - **Cầu nối Python IMAP Local (`backend/imap_bridge.py`)** dùng Google App Password.
+   - Tích hợp sẵn **6 Email mẫu thực tế FTU** (Học bổng KKHT, Đăng ký tín chỉ QLĐT, Tiểu luận KTE309, Workshop +5 ĐRL, Đối chiếu học phí TCKT, Bản tin FTU Weekly) để trải nghiệm ngay.
 
-Để đưa giao diện lên GitHub Pages, đưa nội dung dự án lên nhánh mặc định. Vào **Settings → Pages**, chọn **Deploy from a branch**, chọn nhánh mặc định và thư mục **/ (root)**. Giao diện chỉ cần các tệp HTML, CSS, JavaScript và JSON trong thư mục gốc.
+2. **Phân tích Công việc & Trích xuất Deadline:**
+   - Nhận diện email nào có công việc cần xử lý, email nào chỉ là bản tin thông tin.
+   - Trích xuất chính xác mốc thời gian, đếm ngược deadline, phân loại mức độ ưu tiên (`KHẨN CẤP`, `Ưu tiên cao`, `Trung bình`, `Tham khảo`) và bóc tách các yêu cầu cụ thể.
 
-## Chạy mô hình trong GitHub Actions
+3. **Tự động sinh & điều phối Sub-Agent (Multi-Agent Orchestration):**
+   - `Policy & Checklist Agent`: Bóc tách quy định, tạo danh sách kiểm tra chi tiết.
+   - `Deadline Scheduler Agent`: Xuất tệp lịch `.ics` (có cảnh báo trước 24h) để nhập thẳng vào Google Calendar / Apple Calendar / Outlook.
+   - `Academic Outline Agent`: Lập đề cương bài tiểu luận / báo cáo theo chuẩn FTU.
+   - `FTU Email Composer & Form Agent`: Soạn email phản hồi / xác nhận đúng văn phong FTU, hỗ trợ mở trực tiếp trên Gmail hoặc lưu vào Gmail Drafts.
 
-1. Trong repository, vào **Settings → Secrets and variables → Actions → New repository secret**. Đặt tên `OPENAI_API_KEY`. Có thể đặt biến repository `OPENAI_MODEL` để đổi mô hình mặc định `gpt-4.1-mini`.
-2. Vào **Actions → Chạy Agent AI mẫu → Run workflow**, chọn `mail-triage` để phân loại hoặc chọn một Agent chuyên trách. Workflow cần có trên nhánh mặc định.
-3. Mở lần chạy và xem kết quả tại **Summary**. OpenAI API có thể phát sinh phí theo tài khoản API.
+4. **Cổng Phê duyệt Dữ liệu Cá nhân (HITL Guardrail):**
+   - Tự động phát hiện các trường dữ liệu cá nhân (`MSSV`, `Họ tên`, `CCCD`, `SĐT`, `Số tài khoản ngân hàng`, `GPA`, `Điểm rèn luyện`, hành động gửi email ra ngoài).
+   - **Tạm dừng Sub-Agent ngay lập tức** và đưa vào hàng đợi phê duyệt để người dùng xem (mặc định che giá trị nhạy cảm), chỉnh sửa và chọn **Phê duyệt** hoặc **Từ chối**.
+   - Lưu đầy đủ **Nhật ký kiểm duyệt (Audit Log)** và lưu Hồ sơ sinh viên 100% cục bộ trên trình duyệt (`localStorage`).
 
-GitHub Pages và GitHub Actions là hai điểm chạy riêng. Nút trong trang web hiển thị bản nháp mẫu. Để dùng mô hình, khởi chạy trong tab Actions. Dự án dùng dữ liệu giả lập và chưa có kết nối email công vụ.
+---
+
+## Chạy cục bộ (Local Development)
+
+```bash
+npm install
+npm run dev
+```
+
+Mở trình duyệt tại `http://localhost:5173`.
+
+### (Tùy chọn) Chạy cầu nối Python IMAP Local
+
+```bash
+cd backend
+pip install -r requirements.txt
+uvicorn imap_bridge:app --host 127.0.0.1 --port 8000 --reload
+```
+
+---
+
+## Đẩy lên GitHub & Truy cập mọi lúc mọi nơi với GitHub Pages (`github/ftu-email-agent`)
+
+Dự án đã tích hợp sẵn GitHub Actions tại `.github/workflows/deploy.yml` và cấu hình `vite.config.ts` (`base: './'`) để deploy tự động lên GitHub Pages.
+
+1. Tạo repository mới trên GitHub có tên **`ftu-email-agent`**.
+2. Chạy lệnh trong thư mục dự án:
+
+```bash
+git remote add origin https://github.com/<USERNAME_CUA_BAN>/ftu-email-agent.git
+git branch -M main
+git push -u origin main
+```
+
+3. Trên GitHub, vào **Settings → Pages → Build and deployment → Source** chọn **GitHub Actions**.
+4. Sau ~1 phút, ứng dụng của bạn sẽ hoạt động trực tuyến tại:
+   `https://<USERNAME_CUA_BAN>.github.io/ftu-email-agent/`
+
+> **Bảo mật khi chạy trên GitHub Pages:** Toàn bộ API Key (Gemini / OpenAI) và Hồ sơ sinh viên FTU chỉ được lưu trong `localStorage` của trình duyệt người dùng, không bao giờ gửi qua máy chủ trung gian.
