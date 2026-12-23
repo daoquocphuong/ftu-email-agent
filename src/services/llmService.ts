@@ -22,6 +22,7 @@ import { detectBodyReferenceHints } from './linkExtractor';
 export interface PlannedAnalysisResult {
   analysis: EmailAnalysis;
   subAgents: SpawnedSubAgent[];
+  llmError?: string;
 }
 
 function extractJsonBlock(text: string): any {
@@ -682,6 +683,7 @@ JSON SCHEMA (trả về tiếng Việt rõ ràng, thực tế):
 
 Quy tắc bảo mật bắt buộc: Bất kỳ Sub-Agent nào dùng dữ liệu cá nhân (MSSV, CCCD, SĐT, STK, GPA...) hoặc soạn email/điền form ra ngoài phải có requiresApproval = true và liệt kê rõ sensitiveFields.`;
 
+  let llmError: string | undefined;
   try {
     const llmRes = await runActiveLLM(settings, prompt, true);
     if (llmRes) {
@@ -787,11 +789,13 @@ Quy tắc bảo mật bắt buộc: Bất kỳ Sub-Agent nào dùng dữ liệu 
         subAgents,
       };
     }
-  } catch (err) {
+  } catch (err: any) {
+    llmError = err?.message || 'Lỗi gọi AI API — đã chuyển tạm sang bộ máy phân tích cục bộ.';
     console.warn('LLM analysis failed, falling back to local engine:', err);
   }
 
-  return buildLocalAnalysisAndPlan(email, settings.strictPiiApproval, deepMode, profile);
+  const localRes = buildLocalAnalysisAndPlan(email, settings.strictPiiApproval, deepMode, profile);
+  return { ...localRes, llmError };
 }
 
 // ---------- Sub-Agent Execution (Generates Real Deliverables) ----------
@@ -1044,29 +1048,39 @@ export async function executeSubAgentTask(params: {
   profile: FTUStudentProfile;
   settings: AppSettings;
   approvedFields?: Record<string, string>;
-}): Promise<SubAgentArtifact> {
-  const { email, agent, profile, settings, approvedFields } = params;
+  priorArtifacts?: Array<{ agentName: string; title: string; content: string }>;
+  userInstruction?: string;
+}): Promise<{ artifact: SubAgentArtifact; llmError?: string }> {
+  const { email, agent, profile, settings, approvedFields, priorArtifacts = [], userInstruction } = params;
 
-  if (agent.roleType === 'calendar_scheduler') {
-    return buildLocalSubAgentArtifact(email, agent, profile, approvedFields);
+  if (agent.roleType === 'calendar_scheduler' && !userInstruction) {
+    return { artifact: buildLocalSubAgentArtifact(email, agent, profile, approvedFields) };
   }
 
   const approvedDataSummary = approvedFields
     ? Object.entries(approvedFields)
+        .filter(([, v]) => Boolean(v?.trim()))
         .map(([k, v]) => `- ${k}: ${v}`)
-        .join('\n')
+        .join('\n') || 'Người dùng đã phê duyệt nhưng không cung cấp thêm trường cá nhân nào.'
     : 'KHÔNG được phép sử dụng dữ liệu cá nhân nhạy cảm trong task này.';
 
   const attachmentContext = buildAttachmentsPromptSection(email);
   const linksContext = buildLinksPromptSection(email.extractedLinks || []);
+  const priorContext =
+    priorArtifacts.length > 0
+      ? priorArtifacts
+          .map((p) => `[Kết quả từ ${p.agentName} — ${p.title}]\n${p.content.slice(0, 1400)}`)
+          .join('\n\n')
+      : 'Chưa có kết quả từ Sub-Agent trước.';
 
-  const prompt = `Bạn là Sub-Agent "${agent.name}" (${agent.roleLabel}) trong hệ thống FTU Email AI Agent.
-Nhiệm vụ của bạn: ${agent.objective}
-
+  const prompt = `Bạn là Sub-Agent chuyên trách "${agent.name}" (${agent.roleLabel}) trong hệ thống FTU Email Multi-Agent.
+Mục tiêu cụ thể của bạn: ${agent.objective}
+${userInstruction ? `\nYÊU CẦU CHỈNH SỬA / DẶN DÒ TRỰC TIẾP TỪ NGƯỜI DÙNG (BẮT BUỘC TUÂN THỦ): ${userInstruction}\n` : ''}
 Thông tin Email gốc:
 - Từ: ${email.fromName} <${email.fromEmail}>
 - Tiêu đề: ${email.subject}
-- Nội dung: ${email.body}
+- Nội dung:
+${email.body}
 
 Nội dung các tệp đính kèm đã bóc tách:
 ${attachmentContext}
@@ -1077,37 +1091,53 @@ ${linksContext}
 Kế hoạch Làm gì & Làm như thế nào của Orchestrator:
 ${email.analysis?.deepPlan ? JSON.stringify(email.analysis.deepPlan, null, 2).slice(0, 2500) : 'Chưa có'}
 
-Dữ liệu cá nhân ĐÃ ĐƯỢC NGƯỜI DÙNG PHÊ DUYỆT sử dụng:
+Dữ liệu bàn giao từ các Sub-Agent chạy trước (Multi-Agent Handoff):
+${priorContext}
+
+Dữ liệu cá nhân ĐÃ ĐƯỢC NGƯỜI DÙNG PHÊ DUYỆT sử dụng (chỉ dùng đúng các giá trị này, tuyệt đối không bịa thêm số liệu giả):
 ${approvedDataSummary}
 
-Hãy tạo kết quả đầu ra hoàn chỉnh, thực tế, chuyên nghiệp bằng tiếng Việt (bám sát chi tiết trong file đính kèm & đường link; nếu là email draft thì viết chuẩn văn phong FTU; nếu là hướng dẫn/đề cương/gói dữ liệu form thì trình bày Markdown rõ ràng). Không giải thích thừa.`;
+Tiêu chuẩn chất lượng bắt buộc:
+- Tuyệt đối không viết chung chung hay dùng văn mẫu rỗng. Trích dẫn đúng tên tệp, mã môn, mốc giờ, đường link, yêu cầu cụ thể từ email/tệp đính kèm.
+- Nếu là email draft: viết hoàn chỉnh, lịch sự chuẩn văn phong đại học, sẵn sàng gửi ngay (không kèm lời giải thích thừa bên ngoài).
+- Nếu là kế hoạch / đề cương / gói dữ liệu điền form / báo cáo rà soát: trình bày Markdown rõ ràng, phân mục hành động cụ thể.`;
 
+  let llmError: string | undefined;
   try {
     const llmRes = await runActiveLLM(settings, prompt, false);
     if (llmRes && llmRes.text.trim()) {
       if (agent.roleType === 'email_composer') {
         const fallback = buildLocalSubAgentArtifact(email, agent, profile, approvedFields);
         return {
-          type: 'email_draft',
-          title: `Bản nháp AI (${llmRes.engine.toUpperCase()}) gửi ${email.fromEmail}`,
-          content: llmRes.text.trim(),
-          metadata: fallback.metadata,
+          artifact: {
+            type: 'email_draft',
+            title: `Bản nháp AI (${llmRes.engine.toUpperCase()}) gửi ${email.fromEmail}`,
+            content: llmRes.text.trim(),
+            metadata: fallback.metadata,
+          },
         };
       }
       return {
-        type:
-          agent.roleType === 'policy_researcher'
-            ? 'checklist'
-            : agent.roleType === 'form_preparer'
-            ? 'form_payload'
-            : 'markdown',
-        title: `${agent.roleLabel} (AI ${llmRes.engine.toUpperCase()})`,
-        content: llmRes.text.trim(),
+        artifact: {
+          type:
+            agent.roleType === 'policy_researcher'
+              ? 'checklist'
+              : agent.roleType === 'form_preparer'
+              ? 'form_payload'
+              : 'markdown',
+          title: `${agent.roleLabel} (AI ${llmRes.engine.toUpperCase()})`,
+          content: llmRes.text.trim(),
+        },
       };
     }
-  } catch (err) {
+  } catch (err: any) {
+    llmError = err?.message || 'Lỗi gọi AI khi chạy Sub-Agent.';
     console.warn('Sub-agent LLM execution failed, using local artifact generator:', err);
   }
 
-  return buildLocalSubAgentArtifact(email, agent, profile, approvedFields);
+  const localArtifact = buildLocalSubAgentArtifact(email, agent, profile, approvedFields);
+  if (userInstruction) {
+    localArtifact.content = `${localArtifact.content}\n\n---\n**Ghi chú yêu cầu chỉnh sửa từ người dùng:** ${userInstruction}\n*(Gợi ý: Cấu hình Gemini API Key hoặc OpenAI API Key trong Cài đặt & Kết nối để Sub-Agent viết lại nội dung hoàn toàn bằng AI theo yêu cầu này.)*`;
+  }
+  return { artifact: localArtifact, llmError };
 }

@@ -17,6 +17,7 @@ import {
   MailPlus,
   Paperclip,
   Play,
+  Plus,
   RefreshCw,
   ScanSearch,
   Search,
@@ -43,6 +44,7 @@ import { ProfileVaultView } from './components/ProfileVaultView';
 import { SettingsView } from './components/SettingsView';
 import { SubAgentCard } from './components/SubAgentCard';
 import { useAgentOrchestrator } from './hooks/useAgentOrchestrator';
+import type { SubAgentRoleType } from './types/agent';
 import { downloadTextFile, generateIcsContent } from './utils/icsExport';
 import { PERSONAL_DATA_LABELS } from './utils/piiGuard';
 
@@ -62,6 +64,8 @@ export function App() {
     hasSessionImapAuth,
     gmailError,
     imapError,
+    llmWarning,
+    setLlmWarning,
     syncSuccess,
     isBatchRunning,
     analyzeAndOrchestrateEmail,
@@ -70,6 +74,9 @@ export function App() {
     runSpawnedSubAgents,
     approveRequest,
     rejectRequest,
+    updateSubAgentArtifact,
+    refineSubAgent,
+    spawnCustomSubAgent,
     addManualEmail,
     importEmlFile,
     connectAndSyncGmail,
@@ -87,6 +94,11 @@ export function App() {
   const [showRawBody, setShowRawBody] = useState(true);
   const [showAddEmailModal, setShowAddEmailModal] = useState(false);
   const [activeApprovalModalId, setActiveApprovalModalId] = useState<string | null>(null);
+  const [showCustomAgentForm, setShowCustomAgentForm] = useState(false);
+  const [customAgentName, setCustomAgentName] = useState('');
+  const [customAgentRole, setCustomAgentRole] = useState<SubAgentRoleType>('document_drafter');
+  const [customAgentObjective, setCustomAgentObjective] = useState('');
+  const [customAgentNeedsPii, setCustomAgentNeedsPii] = useState(false);
 
   const pendingApprovals = useMemo(() => approvals.filter((a) => a.status === 'pending'), [approvals]);
   const selectedEmail = useMemo(
@@ -314,7 +326,33 @@ export function App() {
         </header>
 
         {/* Tab Views */}
-        <div className="flex-1 p-4 sm:p-6">
+        <div className="flex-1 p-4 sm:p-6 space-y-4">
+          {llmWarning && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div>
+                  <strong>AI API gặp lỗi (đang dùng tạm Local Engine):</strong> {llmWarning}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-bold text-white hover:bg-amber-700"
+                >
+                  Kiểm tra API Key
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLlmWarning(null)}
+                  className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  Đóng
+                </button>
+              </div>
+            </div>
+          )}
           {/* ================= WORKSPACE TAB ================= */}
           {activeTab === 'workspace' && emails.length === 0 && (
             <DirectEmailConnectPanel
@@ -695,25 +733,111 @@ export function App() {
                     )}
 
                     {/* Spawned Sub-Agents Orchestration Panel */}
-                    {selectedEmail.subAgents.length > 0 && (
+                    {(selectedEmail.subAgents.length > 0 || selectedEmail.analysis) && (
                       <div className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                           <div className="flex items-center gap-2">
                             <Bot className="h-5 w-5 text-rose-700" />
                             <h4 className="text-sm font-bold text-slate-900">
-                              Bước 2: Các Sub-Agent được tự động sinh ra ({selectedEmail.subAgents.length})
+                              Bước 4: Các Sub-Agent chuyên trách ({selectedEmail.subAgents.length})
                             </h4>
                           </div>
-                          {selectedEmail.status === 'planned' && (
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => runSpawnedSubAgents(selectedEmail, selectedEmail.subAgents)}
-                              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
+                              onClick={() => setShowCustomAgentForm((v) => !v)}
+                              className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                             >
-                              <Play className="h-3.5 w-3.5" /> Chạy các Sub-Agent
+                              <Plus className="h-3.5 w-3.5 text-rose-700" />
+                              Tạo thêm Sub-Agent
                             </button>
-                          )}
+                            {selectedEmail.status === 'planned' && (
+                              <button
+                                type="button"
+                                onClick={() => runSpawnedSubAgents(selectedEmail, selectedEmail.subAgents)}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
+                              >
+                                <Play className="h-3.5 w-3.5" /> Chạy các Sub-Agent
+                              </button>
+                            )}
+                          </div>
                         </div>
+
+                        {showCustomAgentForm && (
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!customAgentObjective.trim()) return;
+                              await spawnCustomSubAgent(selectedEmail.id, {
+                                name: customAgentName || 'Custom FTU Sub-Agent',
+                                roleType: customAgentRole,
+                                objective: customAgentObjective,
+                                requiresApproval: customAgentNeedsPii,
+                              });
+                              setCustomAgentName('');
+                              setCustomAgentObjective('');
+                              setCustomAgentNeedsPii(false);
+                              setShowCustomAgentForm(false);
+                            }}
+                            className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4 space-y-3 text-xs"
+                          >
+                            <div className="font-bold text-indigo-950">Khởi tạo thêm Sub-Agent tùy chỉnh cho email này</div>
+                            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                              <input
+                                type="text"
+                                placeholder="Tên Sub-Agent (VD: Soạn đơn xin gia hạn)"
+                                value={customAgentName}
+                                onChange={(e) => setCustomAgentName(e.target.value)}
+                                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+                              />
+                              <select
+                                value={customAgentRole}
+                                onChange={(e) => setCustomAgentRole(e.target.value as SubAgentRoleType)}
+                                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+                              >
+                                <option value="document_drafter">Soạn tài liệu / Đề cương / Đơn từ</option>
+                                <option value="email_composer">Soạn Email phản hồi</option>
+                                <option value="form_preparer">Chuẩn bị dữ liệu điền Form</option>
+                                <option value="policy_researcher">Phân tích & Lập Checklist</option>
+                                <option value="verifier">Kiểm tra & Rà soát File/Link</option>
+                              </select>
+                            </div>
+                            <textarea
+                              required
+                              rows={2}
+                              placeholder="Mô tả rõ việc Sub-Agent cần làm..."
+                              value={customAgentObjective}
+                              onChange={(e) => setCustomAgentObjective(e.target.value)}
+                              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={customAgentNeedsPii}
+                                  onChange={(e) => setCustomAgentNeedsPii(e.target.checked)}
+                                  className="h-4 w-4 accent-amber-600"
+                                />
+                                <span>Yêu cầu phê duyệt dữ liệu cá nhân (HITL) trước khi chạy</span>
+                              </label>
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowCustomAgentForm(false)}
+                                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-600"
+                                >
+                                  Hủy
+                                </button>
+                                <button
+                                  type="submit"
+                                  className="rounded-lg bg-indigo-600 px-3.5 py-1.5 font-bold text-white hover:bg-indigo-700"
+                                >
+                                  Khởi tạo & Chạy Agent
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        )}
 
                         <div className="space-y-3">
                           {selectedEmail.subAgents.map((agent) => (
@@ -723,6 +847,12 @@ export function App() {
                               isGmailConnected={Boolean(settings.gmailConnectedEmail)}
                               onOpenApproval={(reqId) => setActiveApprovalModalId(reqId)}
                               onPushGmailDraft={pushDraftToGmail}
+                              onUpdateArtifact={(content, subject) =>
+                                updateSubAgentArtifact(selectedEmail.id, agent.id, content, subject)
+                              }
+                              onRefineAgent={(instruction) =>
+                                refineSubAgent(selectedEmail.id, agent.id, instruction)
+                              }
                             />
                           ))}
                         </div>
@@ -766,7 +896,9 @@ export function App() {
                       key={req.id}
                       request={req}
                       inline
-                      onApprove={(id, edited, note) => approveRequest(id, edited, note)}
+                      onApprove={(id, edited, note, saveToProfile) =>
+                        approveRequest(id, edited, note, saveToProfile)
+                      }
                       onReject={(id, note) => rejectRequest(id, note)}
                     />
                   ))}
@@ -990,8 +1122,8 @@ export function App() {
       {activeApprovalModal && (
         <ApprovalCard
           request={activeApprovalModal}
-          onApprove={(id, edited, note) => {
-            approveRequest(id, edited, note);
+          onApprove={(id, edited, note, saveToProfile) => {
+            approveRequest(id, edited, note, saveToProfile);
             setActiveApprovalModalId(null);
           }}
           onReject={(id, note) => {

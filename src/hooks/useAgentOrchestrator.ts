@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { DEFAULT_APP_SETTINGS, EMPTY_STUDENT_PROFILE } from '../data/ftuDemoEmails';
+import { DEFAULT_APP_SETTINGS } from '../data/ftuDemoEmails';
 import {
   base64ToArrayBuffer,
   extractTextFromFileBuffer,
@@ -26,9 +26,16 @@ import type {
   EmailLink,
   EmailMessage,
   FTUStudentProfile,
+  PersonalDataField,
   SpawnedSubAgent,
+  SubAgentRoleType,
 } from '../types/agent';
-import { getProfileValue, PERSONAL_DATA_LABELS } from '../utils/piiGuard';
+import {
+  applyEditedFieldsToProfile,
+  getProfileValue,
+  isEditablePersonalField,
+  PERSONAL_DATA_LABELS,
+} from '../utils/piiGuard';
 
 const STORAGE_KEYS = {
   emails: 'ftu_agent_emails_v1',
@@ -60,13 +67,56 @@ function loadRealEmailsOnly(): EmailMessage[] {
     }));
 }
 
+const LEGACY_MOCK_VALUES = new Set([
+  'Nguyễn Minh Anh',
+  '2311110042',
+  'k62.2311110042@ftu.edu.vn',
+  'Gửi từ k62.2311110042@ftu.edu.vn',
+  '0984123456',
+  '001205018294',
+  'Khoa Kinh tế Quốc tế',
+  'Anh 02 - K62 - KTQT',
+  'BIDV Chi nhánh Đông Đô',
+  '12510001849203',
+  'BIDV Chi nhánh Đông Đô - 12510001849203',
+  '3.78 / 4.00',
+  '92 / 100 (Xuất sắc)',
+]);
+
+function scrubMockString(val?: string): string {
+  if (!val) return '';
+  return LEGACY_MOCK_VALUES.has(val.trim()) ? '' : val;
+}
+
 function loadRealProfile(): FTUStudentProfile {
   const stored = loadJson<Partial<FTUStudentProfile>>(STORAGE_KEYS.profile, {});
-  // Strip old hardcoded demo student profile if user never edited it
-  if (stored.studentId === '2311110042' && stored.fullName === 'Nguyễn Minh Anh') {
-    return { ...EMPTY_STUDENT_PROFILE };
-  }
-  return { ...EMPTY_STUDENT_PROFILE, ...stored };
+  return {
+    fullName: scrubMockString(stored.fullName),
+    studentId: scrubMockString(stored.studentId),
+    ftuEmail: scrubMockString(stored.ftuEmail),
+    phone: scrubMockString(stored.phone),
+    citizenId: scrubMockString(stored.citizenId),
+    faculty: scrubMockString(stored.faculty),
+    className: scrubMockString(stored.className),
+    bankName: scrubMockString(stored.bankName),
+    bankAccount: scrubMockString(stored.bankAccount),
+    gpa: scrubMockString(stored.gpa),
+    drlScore: scrubMockString(stored.drlScore),
+  };
+}
+
+function loadSanitizedApprovals(): ApprovalRequest[] {
+  const stored = loadJson<ApprovalRequest[]>(STORAGE_KEYS.approvals, []);
+  return stored
+    .filter((a) => !String(a.emailId || '').startsWith('ftu-mail-'))
+    .map((a) => {
+      const cleanedFields: Record<string, string> = {};
+      Object.entries(a.editableFields || {}).forEach(([k, v]) => {
+        if (k === 'externalEmailSend') return;
+        cleanedFields[k] = scrubMockString(v);
+      });
+      return { ...a, editableFields: cleanedFields };
+    });
 }
 
 export function useAgentOrchestrator() {
@@ -76,10 +126,8 @@ export function useAgentOrchestrator() {
     ...DEFAULT_APP_SETTINGS,
     ...loadJson<Partial<AppSettings>>(STORAGE_KEYS.settings, {}),
   }));
-  const [approvals, setApprovals] = useState<ApprovalRequest[]>(() => {
-    const stored = loadJson<ApprovalRequest[]>(STORAGE_KEYS.approvals, []);
-    return stored.filter((a) => !String(a.emailId || '').startsWith('ftu-mail-'));
-  });
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>(loadSanitizedApprovals);
+  const [llmWarning, setLlmWarning] = useState<string | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() =>
     loadJson(STORAGE_KEYS.auditLogs, [
       {
@@ -170,6 +218,7 @@ export function useAgentOrchestrator() {
       updateEmail(emailSnapshot.id, (e) => ({ ...e, status: 'running_agents' }));
 
       let hasPendingApproval = false;
+      const completedArtifacts: Array<{ agentName: string; title: string; content: string }> = [];
 
       for (const agent of agentsToRun) {
         const now = new Date().toISOString();
@@ -183,21 +232,25 @@ export function useAgentOrchestrator() {
           ],
         }));
 
-        await delay(380);
+        await delay(260);
 
         if (agent.requiresApproval) {
           hasPendingApproval = true;
           const currentProfile = profileRef.current;
           const editableFields: Record<string, string> = {};
-          const fieldsToInclude =
-            agent.sensitiveFields.length > 0 ? agent.sensitiveFields : (['fullName', 'studentId', 'ftuEmail'] as const);
+          const rawSensitive =
+            agent.sensitiveFields.length > 0
+              ? agent.sensitiveFields
+              : (['fullName', 'studentId', 'ftuEmail'] as PersonalDataField[]);
 
-          fieldsToInclude.forEach((f) => {
-            editableFields[f] = getProfileValue(currentProfile, f);
+          rawSensitive.forEach((f) => {
+            if (isEditablePersonalField(f)) {
+              editableFields[f] = getProfileValue(currentProfile, f);
+            }
           });
 
           const reqId = `apr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const fieldNames = fieldsToInclude.map((f) => PERSONAL_DATA_LABELS[f]?.label || f).join(', ');
+          const fieldNames = rawSensitive.map((f) => PERSONAL_DATA_LABELS[f]?.label || f).join(', ');
 
           const approvalReq: ApprovalRequest = {
             id: reqId,
@@ -206,10 +259,10 @@ export function useAgentOrchestrator() {
             subAgentName: agent.name,
             actionTitle: `${agent.roleLabel} — ${emailSnapshot.subject}`,
             reason: `Agent con cần truy cập dữ liệu cá nhân (${fieldNames}) để hoàn thành tác vụ: ${agent.objective}`,
-            sensitiveFields: [...fieldsToInclude],
+            sensitiveFields: [...rawSensitive],
             proposedActionType:
               agent.roleType === 'email_composer' ? 'draft_with_pii' : 'use_personal_data',
-            previewContent: `Đích đến dự kiến: ${emailSnapshot.fromName} <${emailSnapshot.fromEmail}>\nMục tiêu: ${agent.objective}\nDữ liệu sẽ được chèn sau khi bạn phê duyệt: ${fieldNames}.`,
+            previewContent: `Đích đến dự kiến: ${emailSnapshot.fromName} <${emailSnapshot.fromEmail}>\nMục tiêu: ${agent.objective}\nDữ liệu sẽ được chèn sau khi bạn kiểm tra, chỉnh sửa và phê duyệt.`,
             editableFields,
             status: 'pending',
             createdAt: new Date().toISOString(),
@@ -226,7 +279,7 @@ export function useAgentOrchestrator() {
               {
                 timestamp: new Date().toISOString(),
                 level: 'security',
-                message: `🔒 PII Guardian tạm dừng Agent! Cần người dùng phê duyệt truy cập: ${fieldNames}.`,
+                message: `🔒 PII Guardian tạm dừng Agent! Cần người dùng kiểm tra/chỉnh sửa & phê duyệt: ${fieldNames}.`,
               },
             ],
           }));
@@ -242,13 +295,21 @@ export function useAgentOrchestrator() {
           continue;
         }
 
-        // Non-PII agent executes autonomously!
+        // Non-PII agent executes autonomously with Multi-Agent Handoff context!
         try {
-          const artifact = await executeSubAgentTask({
+          const { artifact, llmError } = await executeSubAgentTask({
             email: emailSnapshot,
             agent,
             profile: profileRef.current,
             settings: settingsRef.current,
+            priorArtifacts: completedArtifacts,
+          });
+          if (llmError) setLlmWarning(llmError);
+
+          completedArtifacts.push({
+            agentName: agent.name,
+            title: artifact.title,
+            content: artifact.content,
           });
 
           updateSubAgent(emailSnapshot.id, agent.id, (a) => ({
@@ -261,7 +322,9 @@ export function useAgentOrchestrator() {
               {
                 timestamp: new Date().toISOString(),
                 level: 'success',
-                message: `Hoàn tất tác vụ & tạo kết quả "${artifact.title}".`,
+                message: `Hoàn tất tác vụ${
+                  completedArtifacts.length > 1 ? ' (đã kế thừa dữ liệu từ Sub-Agent trước)' : ''
+                } & tạo "${artifact.title}".`,
               },
             ],
           }));
@@ -490,10 +553,18 @@ export function useAgentOrchestrator() {
         });
       }
 
-      const { analysis, subAgents } = await analyzeEmailAndPlanAgents(enrichedTarget, settingsRef.current, {
-        deepMode,
-        profile: profileRef.current,
-      });
+      setLlmWarning(null);
+      const { analysis, subAgents, llmError } = await analyzeEmailAndPlanAgents(
+        enrichedTarget,
+        settingsRef.current,
+        {
+          deepMode,
+          profile: profileRef.current,
+        }
+      );
+      if (llmError) {
+        setLlmWarning(llmError);
+      }
 
       if (!analysis.hasActionableTask) {
         updateEmail(emailId, (e) => ({
@@ -582,13 +653,26 @@ export function useAgentOrchestrator() {
   }, [analyzeAndOrchestrateEmail]);
 
   const approveRequest = useCallback(
-    async (requestId: string, editedFields: Record<string, string>, userNote?: string) => {
+    async (
+      requestId: string,
+      editedFields: Record<string, string>,
+      userNote?: string,
+      saveToProfile = true
+    ) => {
       const req = approvals.find((a) => a.id === requestId);
       if (!req || req.status !== 'pending') return;
 
       const email = emailsRef.current.find((e) => e.id === req.emailId);
       const agent = email?.subAgents.find((s) => s.id === req.subAgentId);
       if (!email || !agent) return;
+
+      if (saveToProfile) {
+        setProfile((prev) => {
+          const updated = applyEditedFieldsToProfile(prev, editedFields);
+          profileRef.current = updated;
+          return updated;
+        });
+      }
 
       const decidedAt = new Date().toISOString();
       setApprovals((prev) =>
@@ -602,7 +686,9 @@ export function useAgentOrchestrator() {
       appendAudit({
         actor: 'user',
         action: 'Người dùng PHÊ DUYỆT dùng dữ liệu cá nhân',
-        detail: `Cho phép ${req.subAgentName} thực thi trên email "${email.subject}".`,
+        detail: `Cho phép ${req.subAgentName} thực thi trên email "${email.subject}".${
+          saveToProfile ? ' (Đã cập nhật vào Hồ sơ FTU)' : ''
+        }`,
         emailId: email.id,
         subAgentId: agent.id,
         severity: 'success',
@@ -621,15 +707,27 @@ export function useAgentOrchestrator() {
         ],
       }));
 
-      await delay(420);
+      await delay(300);
 
-      const artifact = await executeSubAgentTask({
+      // Collect upstream completed Sub-Agent outputs for Multi-Agent Handoff
+      const priorArtifacts = email.subAgents
+        .filter((s) => s.id !== agent.id && s.status === 'completed' && s.artifact)
+        .map((s) => ({
+          agentName: s.name,
+          title: s.artifact!.title,
+          content: s.artifact!.content,
+        }));
+
+      const { artifact, llmError } = await executeSubAgentTask({
         email,
         agent,
         profile: profileRef.current,
         settings: settingsRef.current,
         approvedFields: editedFields,
+        priorArtifacts,
+        userInstruction: userNote,
       });
+      if (llmError) setLlmWarning(llmError);
 
       updateSubAgent(email.id, agent.id, (a) => ({
         ...a,
@@ -663,13 +761,136 @@ export function useAgentOrchestrator() {
       appendAudit({
         actor: 'sub_agent',
         action: `${agent.name} hoàn tất sau phê duyệt`,
-        detail: `Đã tạo "${artifact.title}" sẵn sàng để bạn kiểm tra hoặc tạo Gmail Draft.`,
+        detail: `Đã tạo "${artifact.title}" sẵn sàng để bạn chỉnh sửa hoặc gửi.`,
         emailId: email.id,
         subAgentId: agent.id,
         severity: 'success',
       });
     },
     [appendAudit, approvals, updateSubAgent]
+  );
+
+  const updateSubAgentArtifact = useCallback(
+    (emailId: string, subAgentId: string, nextContent: string, nextSubject?: string) => {
+      updateSubAgent(emailId, subAgentId, (a) => {
+        if (!a.artifact) return a;
+        return {
+          ...a,
+          artifact: {
+            ...a.artifact,
+            content: nextContent,
+            metadata:
+              nextSubject !== undefined
+                ? { ...(a.artifact.metadata || {}), subject: nextSubject }
+                : a.artifact.metadata,
+          },
+        };
+      });
+    },
+    [updateSubAgent]
+  );
+
+  const refineSubAgent = useCallback(
+    async (emailId: string, subAgentId: string, instruction: string) => {
+      const email = emailsRef.current.find((e) => e.id === emailId);
+      const agent = email?.subAgents.find((s) => s.id === subAgentId);
+      if (!email || !agent || !instruction.trim()) return;
+
+      const approvedReq = approvals.find(
+        (a) => a.subAgentId === subAgentId && a.status === 'approved'
+      );
+
+      updateSubAgent(emailId, subAgentId, (a) => ({
+        ...a,
+        status: 'running',
+        logs: [
+          ...a.logs,
+          {
+            timestamp: new Date().toISOString(),
+            level: 'info',
+            message: `🔄 Đang chạy lại theo yêu cầu chỉnh sửa: "${instruction.trim()}"`,
+          },
+        ],
+      }));
+
+      const priorArtifacts = email.subAgents
+        .filter((s) => s.id !== agent.id && s.status === 'completed' && s.artifact)
+        .map((s) => ({
+          agentName: s.name,
+          title: s.artifact!.title,
+          content: s.artifact!.content,
+        }));
+
+      const { artifact, llmError } = await executeSubAgentTask({
+        email,
+        agent,
+        profile: profileRef.current,
+        settings: settingsRef.current,
+        approvedFields: approvedReq?.editableFields,
+        priorArtifacts,
+        userInstruction: instruction.trim(),
+      });
+      if (llmError) setLlmWarning(llmError);
+
+      updateSubAgent(emailId, subAgentId, (a) => ({
+        ...a,
+        status: 'completed',
+        artifact,
+        completedAt: new Date().toISOString(),
+        logs: [
+          ...a.logs,
+          {
+            timestamp: new Date().toISOString(),
+            level: 'success',
+            message: `Đã cập nhật kết quả "${artifact.title}" theo yêu cầu của bạn.`,
+          },
+        ],
+      }));
+    },
+    [approvals, updateSubAgent]
+  );
+
+  const spawnCustomSubAgent = useCallback(
+    async (
+      emailId: string,
+      input: { name: string; roleType: SubAgentRoleType; objective: string; requiresApproval: boolean }
+    ) => {
+      const email = emailsRef.current.find((e) => e.id === emailId);
+      if (!email) return;
+
+      const roleLabels: Record<SubAgentRoleType, string> = {
+        verifier: 'Rà soát tài liệu & kiểm chứng',
+        policy_researcher: 'Phân tích & Lập checklist',
+        calendar_scheduler: 'Lập lịch nhắc hạn (.ICS)',
+        document_drafter: 'Soạn tài liệu / Đề cương',
+        form_preparer: 'Chuẩn bị dữ liệu biểu mẫu',
+        email_composer: 'Soạn Email phản hồi',
+      };
+
+      const newAgent: SpawnedSubAgent = {
+        id: `${emailId}-custom-${Date.now()}`,
+        name: input.name.trim() || 'Custom Sub-Agent',
+        roleType: input.roleType,
+        roleLabel: roleLabels[input.roleType] || 'Tác vụ tùy chỉnh',
+        objective: input.objective.trim(),
+        status: 'queued',
+        requiresApproval: input.requiresApproval,
+        sensitiveFields: input.requiresApproval
+          ? email.analysis?.detectedPersonalDataFields.length
+            ? email.analysis.detectedPersonalDataFields
+            : ['fullName', 'studentId', 'ftuEmail']
+          : [],
+        logs: [],
+      };
+
+      const updatedEmail: EmailMessage = {
+        ...email,
+        subAgents: [...email.subAgents, newAgent],
+      };
+      updateEmail(emailId, () => updatedEmail);
+      await runSpawnedSubAgents(updatedEmail, [newAgent]);
+    },
+    [runSpawnedSubAgents, updateEmail]
   );
 
   const rejectRequest = useCallback(
@@ -938,6 +1159,8 @@ export function useAgentOrchestrator() {
     hasSessionImapAuth,
     gmailError,
     imapError,
+    llmWarning,
+    setLlmWarning,
     syncSuccess,
     isBatchRunning,
     analyzeAndOrchestrateEmail,
@@ -946,6 +1169,9 @@ export function useAgentOrchestrator() {
     runSpawnedSubAgents,
     approveRequest,
     rejectRequest,
+    updateSubAgentArtifact,
+    refineSubAgent,
+    spawnCustomSubAgent,
     addManualEmail,
     importEmlFile,
     connectAndSyncGmail,

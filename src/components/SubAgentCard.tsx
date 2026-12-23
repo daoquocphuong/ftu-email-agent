@@ -9,13 +9,15 @@ import {
   FileText,
   Lock,
   Mail,
+  Pencil,
+  RefreshCw,
   ScanSearch,
   Send,
   ShieldAlert,
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { SpawnedSubAgent } from '../types/agent';
 import { downloadTextFile } from '../utils/icsExport';
 import { PERSONAL_DATA_LABELS } from '../utils/piiGuard';
@@ -25,6 +27,8 @@ interface SubAgentCardProps {
   agent: SpawnedSubAgent;
   onOpenApproval?: (approvalRequestId: string) => void;
   onPushGmailDraft?: (to: string, subject: string, body: string) => Promise<any>;
+  onUpdateArtifact?: (content: string, subject?: string) => void;
+  onRefineAgent?: (instruction: string) => Promise<void>;
   isGmailConnected: boolean;
 }
 
@@ -49,11 +53,23 @@ export function SubAgentCard({
   agent,
   onOpenApproval,
   onPushGmailDraft,
+  onUpdateArtifact,
+  onRefineAgent,
   isGmailConnected,
 }: SubAgentCardProps) {
   const [copied, setCopied] = useState(false);
   const [draftStatus, setDraftStatus] = useState<string | null>(null);
   const [showLogs, setShowLogs] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [editContent, setEditContent] = useState(agent.artifact?.content || '');
+  const [editSubject, setEditSubject] = useState(agent.artifact?.metadata?.subject || '');
+  const [refineInput, setRefineInput] = useState('');
+  const [refining, setRefining] = useState(false);
+
+  useEffect(() => {
+    setEditContent(agent.artifact?.content || '');
+    setEditSubject(agent.artifact?.metadata?.subject || '');
+  }, [agent.artifact?.content, agent.artifact?.metadata?.subject]);
 
   const Icon = getRoleIcon(agent.roleType);
   const statusMeta = SUB_AGENT_STATUS_META[agent.status];
@@ -62,6 +78,28 @@ export function SubAgentCard({
     await navigator.clipboard.writeText(text);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleSaveEdit = () => {
+    if (onUpdateArtifact) {
+      onUpdateArtifact(
+        editContent,
+        agent.artifact?.type === 'email_draft' ? editSubject : undefined
+      );
+    }
+    setIsEditing(false);
+  };
+
+  const handleRefineSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refineInput.trim() || !onRefineAgent) return;
+    setRefining(true);
+    try {
+      await onRefineAgent(refineInput.trim());
+      setRefineInput('');
+    } finally {
+      setRefining(false);
+    }
   };
 
   const handleCreateGmailDraft = async () => {
@@ -131,7 +169,7 @@ export function SubAgentCard({
       {agent.sensitiveFields.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700">
-            <Lock className="h-3 w-3" /> Dữ liệu cá nhân:
+            <Lock className="h-3 w-3" /> Dữ liệu / quyền liên quan:
           </span>
           {agent.sensitiveFields.map((f) => (
             <span
@@ -150,7 +188,7 @@ export function SubAgentCard({
           <div className="flex items-center gap-2 text-xs font-medium text-amber-900">
             <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
             <span>
-              Agent đã tạm dừng vì cần sử dụng dữ liệu cá nhân của bạn. Hãy kiểm duyệt trước khi tiếp tục!
+              Agent đã tạm dừng vì cần dữ liệu cá nhân của bạn. Mở kiểm duyệt để chỉnh sửa trực tiếp & phê duyệt!
             </span>
           </div>
           <button
@@ -159,7 +197,7 @@ export function SubAgentCard({
             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition hover:bg-amber-700"
           >
             <Lock className="h-3.5 w-3.5" />
-            Kiểm duyệt & Phê duyệt ngay
+            Kiểm duyệt, Chỉnh sửa & Phê duyệt
           </button>
         </div>
       )}
@@ -190,6 +228,20 @@ export function SubAgentCard({
                 </button>
               ) : (
                 <>
+                  {onUpdateArtifact && (
+                    <button
+                      type="button"
+                      onClick={() => (isEditing ? handleSaveEdit() : setIsEditing(true))}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                        isEditing
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {isEditing ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
+                      {isEditing ? 'Lưu chỉnh sửa' : 'Chỉnh sửa'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleCopy(agent.artifact!.content)}
@@ -253,13 +305,22 @@ export function SubAgentCard({
           )}
 
           {agent.artifact.type === 'email_draft' && agent.artifact.metadata && (
-            <div className="border-b border-slate-200 bg-slate-100/70 px-3.5 py-2 text-xs text-slate-700 space-y-0.5">
+            <div className="border-b border-slate-200 bg-slate-100/70 px-3.5 py-2 text-xs text-slate-700 space-y-1">
               <div>
                 <span className="font-semibold text-slate-500">Tới:</span> {agent.artifact.metadata.to}
               </div>
-              <div>
-                <span className="font-semibold text-slate-500">Tiêu đề:</span>{' '}
-                <span className="font-semibold text-slate-900">{agent.artifact.metadata.subject}</span>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-500 shrink-0">Tiêu đề:</span>
+                {isEditing ? (
+                  <input
+                    type="text"
+                    value={editSubject}
+                    onChange={(e) => setEditSubject(e.target.value)}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-900 focus:border-rose-500 focus:outline-none"
+                  />
+                ) : (
+                  <span className="font-semibold text-slate-900">{agent.artifact.metadata.subject}</span>
+                )}
               </div>
             </div>
           )}
@@ -274,10 +335,43 @@ export function SubAgentCard({
                 Nhấn <strong>Tải file lịch .ICS</strong> ở trên để import ngay vào Google Calendar, Apple Calendar hoặc Outlook.
               </p>
             </div>
+          ) : isEditing ? (
+            <div className="p-3 bg-white">
+              <textarea
+                rows={10}
+                value={editContent}
+                onChange={(e) => setEditContent(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 p-2.5 font-sans text-xs leading-relaxed text-slate-900 focus:border-rose-500 focus:outline-none"
+              />
+            </div>
           ) : (
-            <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap p-3.5 font-sans text-xs leading-relaxed text-slate-800">
+            <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap p-3.5 font-sans text-xs leading-relaxed text-slate-800">
               {agent.artifact.content}
             </pre>
+          )}
+
+          {/* Direct Refine / Re-run instruction bar */}
+          {agent.artifact.type !== 'ics_calendar' && onRefineAgent && (
+            <form
+              onSubmit={handleRefineSubmit}
+              className="flex flex-wrap items-center gap-2 border-t border-slate-200 bg-white px-3 py-2"
+            >
+              <input
+                type="text"
+                value={refineInput}
+                onChange={(e) => setRefineInput(e.target.value)}
+                placeholder="Yêu cầu Agent chỉnh sửa thêm (VD: Viết trang trọng hơn, bổ sung lý do...)..."
+                className="flex-1 min-w-[200px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:bg-white focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={refining || !refineInput.trim()}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refining ? 'animate-spin' : ''}`} />
+                {refining ? 'Đang viết lại...' : 'Chạy lại Agent'}
+              </button>
+            </form>
           )}
         </div>
       )}
