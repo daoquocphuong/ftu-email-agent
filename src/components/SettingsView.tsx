@@ -22,11 +22,10 @@ interface SettingsViewProps {
   settings: AppSettings;
   defaultFtuEmail: string;
   onUpdateSettings: (next: AppSettings) => void;
-  onConnectGmail: (query: string) => Promise<void>;
+  onConnectGmail: (query: string) => Promise<number>;
   onDisconnectGmail: () => void;
-  onSyncImap: (email: string, appPassword: string) => Promise<void>;
-  onClearDemoEmails: () => void;
-  onResetDemo: () => void;
+  onSyncImap: (email: string, appPassword: string) => Promise<number>;
+  onClearAllEmails: () => void;
   onOpenInbox: () => void;
   isSyncing: boolean;
   gmailError: string | null;
@@ -41,8 +40,7 @@ export function SettingsView({
   onConnectGmail,
   onDisconnectGmail,
   onSyncImap,
-  onClearDemoEmails,
-  onResetDemo,
+  onClearAllEmails,
   onOpenInbox,
   isSyncing,
   gmailError,
@@ -529,18 +527,11 @@ export function SettingsView({
         <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
           <button
             type="button"
-            onClick={onClearDemoEmails}
+            onClick={onClearAllEmails}
             className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            Ẩn 6 Email mẫu (chỉ giữ Email thật)
-          </button>
-          <button
-            type="button"
-            onClick={onResetDemo}
-            className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            Khôi phục lại 6 Email mẫu FTU
+            Xóa danh sách Email lưu cục bộ (tải lại từ đầu)
           </button>
         </div>
       </section>

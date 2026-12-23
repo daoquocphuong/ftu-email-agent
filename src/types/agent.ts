@@ -44,9 +44,35 @@ export interface FTUStudentProfile {
   drlScore: string;
 }
 
+export interface EmailAttachment {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes?: number;
+  /** Optional Gmail API identifiers for on-demand binary download */
+  gmailMessageId?: string;
+  gmailAttachmentId?: string;
+  /** Optional base64 payload (e.g. from IMAP bridge or uploaded file) */
+  base64Data?: string;
+  /** Extracted plain text / CSV rows from PDF, DOCX, XLSX, TXT */
+  extractedText?: string;
+  extractionStatus: 'pending' | 'extracting' | 'extracted' | 'unsupported' | 'error';
+  extractionNote?: string;
+}
+
+export interface AttachmentInsight {
+  attachmentId: string;
+  filename: string;
+  summary: string;
+  extractedTasks: string[];
+  deadlinesFound: string[];
+  piiFieldsFound: PersonalDataField[];
+  matchedStudentNote?: string;
+}
+
 export interface EmailMessage {
   id: string;
-  source: 'demo' | 'gmail' | 'imap' | 'manual';
+  source: 'gmail' | 'imap' | 'manual';
   fromName: string;
   fromEmail: string;
   toEmail: string;
@@ -54,7 +80,7 @@ export interface EmailMessage {
   receivedAt: string; // ISO string
   snippet: string;
   body: string;
-  attachments?: string[];
+  attachments?: EmailAttachment[];
   isUnread?: boolean;
   status: EmailStatus;
   analysis?: EmailAnalysis;
@@ -77,6 +103,8 @@ export interface EmailAnalysis {
   deadline: DeadlineInfo;
   keyRequirements: string[];
   detectedPersonalDataFields: PersonalDataField[];
+  attachmentInsights?: AttachmentInsight[];
+  deepAnalyzed?: boolean;
   analyzedAt: string;
   engineUsed: 'gemini' | 'openai' | 'local-engine';
 }

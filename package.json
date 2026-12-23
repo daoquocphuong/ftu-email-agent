@@ -12,9 +12,12 @@
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "lucide-react": "^1.95.0",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "tailwindcss": "^4.3.5"
+    "tailwindcss": "^4.3.5",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

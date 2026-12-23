@@ -53,6 +53,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Họ và tên đầy đủ</label>
             <input
               type="text"
+              placeholder="VD: Nguyễn Văn A"
               value={form.fullName}
               onChange={(e) => update('fullName', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-rose-600 focus:outline-none"
@@ -62,6 +63,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Mã số sinh viên (MSSV)</label>
             <input
               type="text"
+              placeholder="VD: 2311110001"
               value={form.studentId}
               onChange={(e) => update('studentId', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-mono focus:border-rose-600 focus:outline-none"
@@ -71,6 +73,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Email FTU (@ftu.edu.vn)</label>
             <input
               type="email"
+              placeholder="VD: tenban@ftu.edu.vn"
               value={form.ftuEmail}
               onChange={(e) => update('ftuEmail', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-rose-600 focus:outline-none"
@@ -80,6 +83,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Số điện thoại liên hệ</label>
             <input
               type="text"
+              placeholder="VD: 09xxxxxxxx"
               value={form.phone}
               onChange={(e) => update('phone', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-mono focus:border-rose-600 focus:outline-none"
@@ -89,6 +93,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Khoa / Viện đào tạo</label>
             <input
               type="text"
+              placeholder="VD: Khoa Kinh tế Quốc tế"
               value={form.faculty}
               onChange={(e) => update('faculty', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-rose-600 focus:outline-none"
@@ -98,6 +103,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Lớp hành chính / Khóa</label>
             <input
               type="text"
+              placeholder="VD: Anh 01 - K62 - KTQT"
               value={form.className}
               onChange={(e) => update('className', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-rose-600 focus:outline-none"
@@ -107,6 +113,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">GPA hiện tại</label>
             <input
               type="text"
+              placeholder="VD: 3.70 / 4.00"
               value={form.gpa}
               onChange={(e) => update('gpa', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-rose-600 focus:outline-none"
@@ -116,6 +123,7 @@ export function ProfileVaultView({ profile, onSave }: ProfileVaultViewProps) {
             <label className="mb-1 block text-xs font-semibold text-slate-700">Điểm rèn luyện (ĐRL)</label>
             <input
               type="text"
+              placeholder="VD: 90 / 100"
               value={form.drlScore}
               onChange={(e) => update('drlScore', e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-rose-600 focus:outline-none"

@@ -10,6 +10,7 @@ Run directly:
 
 from __future__ import annotations
 
+import base64
 import email
 import imaplib
 import json
@@ -65,6 +66,33 @@ def _extract_body(msg: email.message.Message) -> str:
     return ""
 
 
+def _extract_attachments(msg: email.message.Message, max_bytes: int = 4 * 1024 * 1024) -> List[Dict[str, Any]]:
+    attachments: List[Dict[str, Any]] = []
+    if not msg.is_multipart():
+        return attachments
+    for part in msg.walk():
+        disposition = str(part.get("Content-Disposition") or "")
+        raw_filename = part.get_filename()
+        if not raw_filename and "attachment" not in disposition.lower():
+            continue
+        filename = _decode_mime_str(raw_filename) if raw_filename else ""
+        if not filename:
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        size = len(payload)
+        attachments.append(
+            {
+                "filename": filename,
+                "mime_type": part.get_content_type() or "application/octet-stream",
+                "size_bytes": size,
+                "base64_data": base64.b64encode(payload).decode("ascii") if size <= max_bytes else "",
+            }
+        )
+    return attachments
+
+
 def fetch_imap_emails_core(
     email_addr: str,
     app_password: str,
@@ -109,6 +137,7 @@ def fetch_imap_emails_core(
                 received_at = ""
 
             body = _extract_body(parsed)
+            attachments = _extract_attachments(parsed)
             results.append(
                 {
                     "id": f"imap-{msg_id.decode('utf-8', errors='ignore')}",
@@ -118,6 +147,7 @@ def fetch_imap_emails_core(
                     "subject": subject,
                     "received_at": received_at,
                     "body": body,
+                    "attachments": attachments,
                 }
             )
 

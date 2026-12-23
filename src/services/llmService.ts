@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  AttachmentInsight,
   EmailAnalysis,
   EmailCategory,
   EmailMessage,
@@ -12,6 +13,7 @@ import type {
 } from '../types/agent';
 import { generateIcsContent } from '../utils/icsExport';
 import { detectPersonalDataInText } from '../utils/piiGuard';
+import { analyzeAttachmentLocally } from './attachmentParser';
 
 export interface PlannedAnalysisResult {
   analysis: EmailAnalysis;
@@ -72,7 +74,8 @@ async function callOpenAIText(
     messages: [
       {
         role: 'system',
-        content: 'Bạn là Hệ thống Multi-Agent AI chuyên phân tích email Trường Đại học Ngoại thương (FTU). Trả lời chính xác bằng tiếng Việt.',
+        content:
+          'Bạn là Hệ thống Multi-Agent AI chuyên phân tích email & tài liệu đính kèm Trường Đại học Ngoại thương (FTU). Trả lời chính xác bằng tiếng Việt.',
       },
       { role: 'user', content: prompt },
     ],
@@ -97,7 +100,11 @@ async function callOpenAIText(
   return data.choices?.[0]?.message?.content || '';
 }
 
-async function runActiveLLM(settings: AppSettings, prompt: string, jsonMode = false): Promise<{ text: string; engine: 'gemini' | 'openai' } | null> {
+async function runActiveLLM(
+  settings: AppSettings,
+  prompt: string,
+  jsonMode = false
+): Promise<{ text: string; engine: 'gemini' | 'openai' } | null> {
   if (settings.aiProvider === 'gemini' && settings.geminiApiKey.trim()) {
     const text = await callGeminiText(settings.geminiApiKey.trim(), settings.geminiModel, prompt, jsonMode);
     return { text, engine: 'gemini' };
@@ -115,10 +122,28 @@ async function runActiveLLM(settings: AppSettings, prompt: string, jsonMode = fa
   return null;
 }
 
+function buildAttachmentsPromptSection(email: EmailMessage): string {
+  const extracted = (email.attachments || []).filter(
+    (a) => a.extractionStatus === 'extracted' && a.extractedText?.trim()
+  );
+  if (extracted.length === 0) return 'Không có nội dung tệp đính kèm được bóc tách.';
+
+  let budget = 11000;
+  const parts: string[] = [];
+  for (const att of extracted) {
+    const chunk = (att.extractedText || '').slice(0, Math.min(4500, budget));
+    budget -= chunk.length;
+    parts.push(`[TỆP ĐÍNH KÈM: ${att.filename}]\n${chunk}`);
+    if (budget <= 500) break;
+  }
+  return parts.join('\n\n');
+}
+
 // ---------- Local Vietnamese NLP / Heuristic Orchestration Engine ----------
 
-function parseVietnameseDeadline(text: string): { hasDeadline: boolean; isoDate?: string; displayText: string; urgencyNote?: string } {
-  // Match patterns like "14h00 - 16h30, Thứ Ba ngày 29/12/2026" or "17h00 ngày 25/12/2026" or "23:59 ngày 28/12/2026"
+function parseVietnameseDeadline(
+  text: string
+): { hasDeadline: boolean; isoDate?: string; displayText: string; urgencyNote?: string } {
   const fullMatch = text.match(
     /(?:(\d{1,2})[h:](\d{2})\s*(?:phút)?(?:\s*[-–]\s*\d{1,2}[h:]\d{2})?\s*,?\s*)?(?:thứ\s+\S+(?:\s+\S+)?\s*,?\s*)?(?:ngày\s+)?(\d{1,2})\/(\d{1,2})\/(\d{4})/i
   );
@@ -154,17 +179,38 @@ function inferCategory(email: EmailMessage): EmailCategory {
   return 'thong_tin';
 }
 
-function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boolean): PlannedAnalysisResult {
-  const combined = `${email.subject}\n${email.body}`;
+function buildLocalAnalysisAndPlan(
+  email: EmailMessage,
+  strictPiiApproval: boolean,
+  deepMode: boolean,
+  profile?: FTUStudentProfile
+): PlannedAnalysisResult {
+  const extractedAttachments = (email.attachments || []).filter(
+    (a) => a.extractionStatus === 'extracted' && a.extractedText?.trim()
+  );
+  const attachmentFullText = extractedAttachments.map((a) => a.extractedText || '').join('\n');
+  const combined = `${email.subject}\n${email.body}${deepMode && attachmentFullText ? `\n${attachmentFullText}` : ''}`;
   const lower = combined.toLowerCase();
-  const isNewsletter = /(bản tin tự động|không cần phản hồi|điểm tin nổi bật|newsletter)/i.test(lower);
+  const isNewsletter =
+    extractedAttachments.length === 0 &&
+    /(bản tin tự động|không cần phản hồi|điểm tin nổi bật|newsletter)/i.test(lower);
 
   const category = inferCategory(email);
-  const deadline = parseVietnameseDeadline(combined);
-  const piiFields =
+  const deadline = parseVietnameseDeadline(`${email.subject}\n${email.body}`);
+  const effectiveDeadline = deadline.hasDeadline ? deadline : parseVietnameseDeadline(attachmentFullText);
+
+  const attachmentInsights: AttachmentInsight[] =
+    deepMode && profile
+      ? (email.attachments || []).map((att) => analyzeAttachmentLocally(att, profile))
+      : [];
+
+  const piiSet = new Set<PersonalDataField>(
     category === 'su_kien' && /không yêu cầu nộp hồ sơ/i.test(lower)
       ? []
-      : detectPersonalDataInText(combined);
+      : detectPersonalDataInText(combined)
+  );
+  attachmentInsights.forEach((ins) => ins.piiFieldsFound.forEach((f) => piiSet.add(f)));
+  const piiFields = Array.from(piiSet);
 
   if (isNewsletter) {
     return {
@@ -172,11 +218,14 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
         hasActionableTask: false,
         category: 'thong_tin',
         priority: 'none',
-        summary: 'Email bản tin cập nhật thông tin chung của FTU, không phát sinh đầu việc hay hạn chót cần thực hiện.',
+        summary:
+          'Email bản tin cập nhật thông tin chung của FTU, không phát sinh đầu việc hay hạn chót cần thực hiện.',
         problemStatement: 'Không có công việc cần giải quyết.',
         deadline: { hasDeadline: false, displayText: 'Không có' },
         keyRequirements: ['Đọc tham khảo (không yêu cầu phản hồi).'],
         detectedPersonalDataFields: [],
+        attachmentInsights: [],
+        deepAnalyzed: deepMode,
         analyzedAt: new Date().toISOString(),
         engineUsed: 'local-engine',
       },
@@ -185,8 +234,15 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
   }
 
   let priority: TaskPriority = 'medium';
-  if (/(khẩn|loại khỏi danh sách|ảnh hưởng danh sách dự thi)/i.test(lower)) priority = 'urgent';
-  else if (deadline.hasDeadline && (category === 'hoc_bong_ctct' || category === 'dao_tao' || category === 'tai_chinh' || category === 'hoc_thuat')) {
+  if (/(khẩn|loại khỏi danh sách|ảnh hưởng danh sách dự thi|chưa xác nhận stk)/i.test(lower)) {
+    priority = 'urgent';
+  } else if (
+    effectiveDeadline.hasDeadline &&
+    (category === 'hoc_bong_ctct' ||
+      category === 'dao_tao' ||
+      category === 'tai_chinh' ||
+      category === 'hoc_thuat')
+  ) {
     priority = 'high';
   } else if (category === 'su_kien') {
     priority = 'low';
@@ -200,54 +256,65 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
     .map((l) => l.replace(/^(\d+\.|[-•*])\s+/, ''))
     .slice(0, 5);
 
-  const keyRequirements =
-    requirementLines.length > 0
-      ? requirementLines
-      : ['Rà soát nội dung email và hoàn thành đúng thời hạn yêu cầu.'];
+  // Merge extra detailed tasks discovered inside attachments!
+  const attExtraTasks: string[] = [];
+  for (const ins of attachmentInsights) {
+    if (ins.matchedStudentNote) {
+      attExtraTasks.push(`[Từ ${ins.filename}] ${ins.matchedStudentNote}`);
+    }
+    for (const t of ins.extractedTasks.slice(0, 3)) {
+      attExtraTasks.push(`[Từ ${ins.filename}] ${t}`);
+    }
+  }
+
+  const keyRequirements = [...requirementLines, ...attExtraTasks].slice(0, 9);
+  if (keyRequirements.length === 0) {
+    keyRequirements.push('Rà soát nội dung email và hoàn thành đúng thời hạn yêu cầu.');
+  }
 
   const categoryProblemMap: Record<EmailCategory, string> = {
-    hoc_bong_ctct: 'Hoàn thiện và gửi email xác nhận hồ sơ Học bổng KKHT kèm thông tin định danh & tài khoản BIDV trước hạn chót.',
-    dao_tao: 'Kiểm tra kế hoạch tín chỉ HK2, đặt lịch mở cổng đăng ký và chuẩn bị đơn đề nghị mở lớp (nếu thiếu môn).',
-    hoc_thuat: 'Lập cấu trúc bài tiểu luận theo đúng rubric, kiểm soát đạo văn Turnitin và chuẩn bị email xác nhận nộp bài.',
-    tai_chinh: 'Đối chiếu trạng thái công nợ học phí HK1 trên cổng FTU và chuẩn bị hồ sơ/email phản hồi nếu có chênh lệch.',
-    su_kien: 'Đánh giá giá trị sự kiện (+5 ĐRL) và thêm lịch tham dự vào Calendar cá nhân.',
-    thong_tin: 'Tổng hợp yêu cầu và lập kế hoạch thực hiện công việc từ email FTU.',
+    hoc_bong_ctct: `Rà soát yêu cầu từ ${email.fromName} liên quan đến học bổng / công tác sinh viên và hoàn thiện hồ sơ trước hạn chót.`,
+    dao_tao: `Kiểm tra thông báo đào tạo / tín chỉ "${email.subject}" và thực hiện đúng mốc thời gian quy định.`,
+    hoc_thuat: `Rà soát yêu cầu học thuật / bài nộp trong "${email.subject}" (kèm file đính kèm nếu có) và hoàn thành đúng hạn.`,
+    tai_chinh: `Kiểm tra thông tin tài chính / học phí trong "${email.subject}" và phản hồi đối chiếu trước hạn chót.`,
+    su_kien: `Xem xét lịch trình sự kiện "${email.subject}" và thêm lịch nhắc nhở vào Calendar nếu tham dự.`,
+    thong_tin: `Tổng hợp yêu cầu từ email "${email.subject}" (và tệp đính kèm nếu có) để triển khai các đầu việc cần thiết.`,
   };
+
+  const extraDeepSummary =
+    deepMode && extractedAttachments.length > 0
+      ? ` Đã rà soát chuyên sâu ${extractedAttachments.length} tệp đính kèm (${extractedAttachments
+          .map((a) => a.filename)
+          .join(', ')}).`
+      : '';
+
+  const dynamicSummary = `${email.fromName}: ${email.snippet.slice(0, 140)}${
+    effectiveDeadline.hasDeadline ? ` — Hạn: ${effectiveDeadline.displayText}.` : '.'
+  }${extraDeepSummary}`;
 
   const summaryMap: Record<EmailCategory, string> = {
-    hoc_bong_ctct: `Phòng CTCT&SV yêu cầu xác nhận hồ sơ học bổng KKHT (GPA, ĐRL, CCCD, STK BIDV) trước ${deadline.displayText}.`,
-    dao_tao: `Phòng QLĐT thông báo lịch đăng ký tín chỉ bổ sung và nhận đơn mở lớp HK2 hạn ${deadline.displayText}.`,
-    hoc_thuat: `Giảng viên nhắc nộp tiểu luận cuối kỳ KTE309 kèm kiểm tra Turnitin <20% trước ${deadline.displayText}.`,
-    tai_chinh: `Phòng Tài chính - Kế toán yêu cầu đối chiếu công nợ học phí HK1 trước ${deadline.displayText}.`,
-    su_kien: `Lời mời tham dự Workshop AI & Data Analytics tại D201 (${deadline.displayText}), cộng 5 điểm rèn luyện.`,
-    thong_tin: `Email từ ${email.fromName} có đầu việc cần xử lý${deadline.hasDeadline ? ` (hạn ${deadline.displayText})` : ''}.`,
+    hoc_bong_ctct: dynamicSummary,
+    dao_tao: dynamicSummary,
+    hoc_thuat: dynamicSummary,
+    tai_chinh: dynamicSummary,
+    su_kien: dynamicSummary,
+    thong_tin: dynamicSummary,
   };
 
-  // Dynamically spawn specialized sub-agents based on task requirements
+  // Dynamically spawn specialized sub-agents
   const subAgents: SpawnedSubAgent[] = [];
-  const mkId = (suffix: string) => `${email.id}-agent-${suffix}`;
+  const mkId = (suffix: string) => `${email.id}-agent-${suffix}${deepMode ? '-deep' : ''}`;
 
-  // 1. Policy / Checklist Research Sub-Agent (No PII needed -> runs autonomously)
-  subAgents.push({
-    id: mkId('research'),
-    name: 'Policy & Checklist Agent',
-    roleType: 'policy_researcher',
-    roleLabel: 'Phân tích yêu cầu & Checklist',
-    objective: `Bóc tách toàn bộ điều kiện, quy định và tạo danh sách kiểm tra chi tiết cho "${email.subject.slice(0, 55)}..."`,
-    status: 'queued',
-    requiresApproval: false,
-    sensitiveFields: [],
-    logs: [],
-  });
-
-  // 2. Calendar & Deadline Sub-Agent (if deadline exists, no PII needed)
-  if (deadline.hasDeadline) {
+  // 0. Dedicated Attachment Deep-Auditor Agent when attachments were extracted!
+  if (deepMode && extractedAttachments.length > 0) {
     subAgents.push({
-      id: mkId('calendar'),
-      name: 'Deadline Scheduler Agent',
-      roleType: 'calendar_scheduler',
-      roleLabel: 'Lập lịch & Tạo file .ICS',
-      objective: `Tạo sự kiện nhắc nhở tự động trước 24h cho mốc ${deadline.displayText} (xuất file .ics).`,
+      id: mkId('att-auditor'),
+      name: 'Attachment Deep-Auditor Agent',
+      roleType: 'verifier',
+      roleLabel: `Bóc tách & Đối chiếu ${extractedAttachments.length} File đính kèm`,
+      objective: `Đọc kỹ từng tệp (${extractedAttachments
+        .map((a) => a.filename)
+        .join(', ')}), trích xuất mốc thời gian ẩn, quy tắc đặt tên file, tiêu chí chấm điểm và đối chiếu MSSV.`,
       status: 'queued',
       requiresApproval: false,
       sensitiveFields: [],
@@ -255,14 +322,43 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
     });
   }
 
-  // 3. Domain-specific non-PII Sub-Agent (e.g., Academic Outline Agent)
+  // 1. Policy / Checklist Research Sub-Agent
+  subAgents.push({
+    id: mkId('research'),
+    name: 'Policy & Checklist Agent',
+    roleType: 'policy_researcher',
+    roleLabel: deepMode ? 'Checklist chi tiết (Email + Đính kèm)' : 'Phân tích yêu cầu & Checklist',
+    objective: `Bóc tách toàn bộ điều kiện, quy định và tạo danh sách kiểm tra chi tiết cho "${email.subject.slice(0, 55)}..."`,
+    status: 'queued',
+    requiresApproval: false,
+    sensitiveFields: [],
+    logs: [],
+  });
+
+  // 2. Calendar & Deadline Sub-Agent
+  if (effectiveDeadline.hasDeadline) {
+    subAgents.push({
+      id: mkId('calendar'),
+      name: 'Deadline Scheduler Agent',
+      roleType: 'calendar_scheduler',
+      roleLabel: 'Lập lịch & Tạo file .ICS',
+      objective: `Tạo sự kiện nhắc nhở tự động trước 24h cho mốc ${effectiveDeadline.displayText} (xuất file .ics).`,
+      status: 'queued',
+      requiresApproval: false,
+      sensitiveFields: [],
+      logs: [],
+    });
+  }
+
+  // 3. Domain-specific Academic Outline Agent
   if (category === 'hoc_thuat') {
     subAgents.push({
       id: mkId('outline'),
       name: 'Academic Outline Agent',
       roleType: 'document_drafter',
       roleLabel: 'Lập dàn ý & Rubric chuẩn FTU',
-      objective: 'Xây dựng đề cương chi tiết bài tiểu luận EVFTA (12-15 trang, chuẩn APA 7th) và checklist Turnitin < 20%.',
+      objective:
+        'Xây dựng đề cương chi tiết bài tiểu luận bám sát cơ cấu điểm Rubric đính kèm (APA 7th, Turnitin < 20%, đúng cú pháp đặt tên file).',
       status: 'queued',
       requiresApproval: false,
       sensitiveFields: [],
@@ -279,7 +375,7 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
       roleType: isFormHeavy ? 'form_preparer' : 'email_composer',
       roleLabel: isFormHeavy ? 'Chuẩn bị hồ sơ cá nhân & Soạn mail' : 'Soạn Email phản hồi chuẩn FTU',
       objective: isFormHeavy
-        ? `Điền thông tin cá nhân (${piiFields.length} trường nhạy cảm) vào mẫu xác nhận và soạn email gửi ${email.fromEmail}.`
+        ? `Điền thông tin cá nhân (${piiFields.length} trường nhạy cảm) vào mẫu xác nhận theo đúng hướng dẫn file đính kèm và soạn email gửi ${email.fromEmail}.`
         : `Soạn email phản hồi/nộp bài gửi ${email.fromEmail} có kèm thông tin định danh sinh viên.`,
       status: 'queued',
       requiresApproval: strictPiiApproval,
@@ -296,9 +392,11 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
       priority,
       summary: summaryMap[category],
       problemStatement: categoryProblemMap[category],
-      deadline,
+      deadline: effectiveDeadline,
       keyRequirements,
       detectedPersonalDataFields: piiFields,
+      attachmentInsights,
+      deepAnalyzed: deepMode,
       analyzedAt: new Date().toISOString(),
       engineUsed: 'local-engine',
     },
@@ -308,9 +406,16 @@ function buildLocalAnalysisAndPlan(email: EmailMessage, strictPiiApproval: boole
 
 export async function analyzeEmailAndPlanAgents(
   email: EmailMessage,
-  settings: AppSettings
+  settings: AppSettings,
+  options?: { deepMode?: boolean; profile?: FTUStudentProfile }
 ): Promise<PlannedAnalysisResult> {
-  const prompt = `Phân tích email FTU sau và trả về DUY NHẤT một JSON hợp lệ theo schema dưới đây.
+  const deepMode = Boolean(options?.deepMode);
+  const profile = options?.profile;
+  const attachmentSection = deepMode ? buildAttachmentsPromptSection(email) : '';
+
+  const prompt = `Phân tích ${
+    deepMode ? 'CHUYÊN SÂU (bao gồm toàn bộ nội dung FILE ĐÍNH KÈM)' : ''
+  } email FTU sau và trả về DUY NHẤT một JSON hợp lệ theo schema dưới đây.
 
 EMAIL:
 - Từ: ${email.fromName} <${email.fromEmail}>
@@ -318,13 +423,20 @@ EMAIL:
 - Thời gian nhận: ${email.receivedAt}
 - Nội dung:
 ${email.body}
+${
+  deepMode
+    ? `\nNỘI DUNG CÁC TỆP ĐÍNH KÈM ĐÃ BÓC TÁCH:\n${attachmentSection}\n\nTHÔNG TIN ĐỐI CHIẾU SINH VIÊN HIỆN TẠI (chỉ dùng để kiểm tra xem có tên/MSSV trong danh sách đính kèm hay không): MSSV=${
+        profile?.studentId || ''
+      }, Họ tên=${profile?.fullName || ''}, Khóa/Lớp=${profile?.className || ''}`
+    : ''
+}
 
 JSON SCHEMA (trả về tiếng Việt tự nhiên):
 {
   "hasActionableTask": boolean,
   "category": "dao_tao" | "hoc_bong_ctct" | "hoc_thuat" | "tai_chinh" | "su_kien" | "thong_tin",
   "priority": "urgent" | "high" | "medium" | "low" | "none",
-  "summary": "Tóm tắt ngắn gọn 1-2 câu",
+  "summary": "Tóm tắt ngắn gọn 1-2 câu (nêu rõ thông tin quan trọng từ file đính kèm nếu có)",
   "problemStatement": "Phân tích rõ công việc cốt lõi cần giải quyết là gì",
   "deadline": {
     "hasDeadline": boolean,
@@ -332,14 +444,24 @@ JSON SCHEMA (trả về tiếng Việt tự nhiên):
     "displayText": "VD: 17:00 ngày 25/12/2026 hoặc Không có",
     "urgencyNote": "Ghi chú mức độ gấp"
   },
-  "keyRequirements": ["Yêu cầu 1", "Yêu cầu 2"],
+  "keyRequirements": ["Yêu cầu 1 (kèm chi tiết từ file đính kèm nếu có)", "Yêu cầu 2"],
   "detectedPersonalDataFields": ["fullName" | "studentId" | "ftuEmail" | "phone" | "citizenId" | "faculty" | "className" | "bankAccount" | "gpa" | "drlScore" | "externalEmailSend"],
+  "attachmentInsights": [
+    {
+      "filename": "Tên file đính kèm",
+      "summary": "Tóm tắt phát hiện quan trọng nhất trong file này",
+      "extractedTasks": ["Đầu việc / quy định cụ thể chỉ có trong file này"],
+      "deadlinesFound": ["Các mốc thời gian / deadline ẩn tìm thấy trong file"],
+      "piiFieldsFound": ["studentId", "bankAccount"],
+      "matchedStudentNote": "Ghi rõ nếu tìm thấy MSSV/tên/khóa của sinh viên trong file (hoặc null)"
+    }
+  ],
   "subAgents": [
     {
       "name": "Tên Agent con ngắn gọn",
-      "roleType": "policy_researcher" | "calendar_scheduler" | "document_drafter" | "email_composer" | "form_preparer" | "verifier",
+      "roleType": "verifier" | "policy_researcher" | "calendar_scheduler" | "document_drafter" | "email_composer" | "form_preparer",
       "roleLabel": "Vai trò bằng tiếng Việt",
-      "objective": "Mục tiêu cụ thể của task con này",
+      "objective": "Mục tiêu cụ thể của task con này (bám sát nội dung file đính kèm nếu có)",
       "requiresApproval": boolean,
       "sensitiveFields": ["...các trường PII mà agent con này cần dùng, rỗng nếu không đụng dữ liệu cá nhân..."]
     }
@@ -352,13 +474,30 @@ Lưu ý bảo mật: Bất kỳ Agent con nào cần dùng dữ liệu cá nhân
     const llmRes = await runActiveLLM(settings, prompt, true);
     if (llmRes) {
       const parsed = extractJsonBlock(llmRes.text);
-      const heuristicPii = detectPersonalDataInText(`${email.subject}\n${email.body}`);
+      const attachmentText = deepMode
+        ? (email.attachments || []).map((a) => a.extractedText || '').join('\n')
+        : '';
+      const heuristicPii = detectPersonalDataInText(`${email.subject}\n${email.body}\n${attachmentText}`);
       const mergedPii = Array.from(
         new Set<PersonalDataField>([
           ...(Array.isArray(parsed.detectedPersonalDataFields) ? parsed.detectedPersonalDataFields : []),
           ...heuristicPii,
         ])
       );
+
+      const rawInsights = Array.isArray(parsed.attachmentInsights) ? parsed.attachmentInsights : [];
+      const mappedInsights: AttachmentInsight[] = rawInsights.map((ins: any, idx: number) => {
+        const matchedAtt = (email.attachments || []).find((a) => a.filename === ins.filename);
+        return {
+          attachmentId: matchedAtt?.id || `llm-att-${idx}`,
+          filename: ins.filename || matchedAtt?.filename || `Tệp #${idx + 1}`,
+          summary: ins.summary || '',
+          extractedTasks: Array.isArray(ins.extractedTasks) ? ins.extractedTasks : [],
+          deadlinesFound: Array.isArray(ins.deadlinesFound) ? ins.deadlinesFound : [],
+          piiFieldsFound: Array.isArray(ins.piiFieldsFound) ? ins.piiFieldsFound : [],
+          matchedStudentNote: ins.matchedStudentNote || undefined,
+        };
+      });
 
       const subAgents: SpawnedSubAgent[] = (Array.isArray(parsed.subAgents) ? parsed.subAgents : []).map(
         (sa: any, idx: number) => {
@@ -370,7 +509,7 @@ Lưu ý bảo mật: Bất kỳ Agent con nào cần dùng dữ liệu cá nhân
               sa.roleType === 'email_composer' ||
               sa.roleType === 'form_preparer');
           return {
-            id: `${email.id}-llm-agent-${idx + 1}`,
+            id: `${email.id}-llm-agent-${idx + 1}${deepMode ? '-deep' : ''}`,
             name: sa.name || `Sub-Agent #${idx + 1}`,
             roleType: (sa.roleType as SubAgentRoleType) || 'policy_researcher',
             roleLabel: sa.roleLabel || 'Xử lý tác vụ con',
@@ -398,6 +537,8 @@ Lưu ý bảo mật: Bất kỳ Agent con nào cần dùng dữ liệu cá nhân
           },
           keyRequirements: Array.isArray(parsed.keyRequirements) ? parsed.keyRequirements : [],
           detectedPersonalDataFields: mergedPii,
+          attachmentInsights: mappedInsights,
+          deepAnalyzed: deepMode,
           analyzedAt: new Date().toISOString(),
           engineUsed: llmRes.engine,
         },
@@ -408,7 +549,7 @@ Lưu ý bảo mật: Bất kỳ Agent con nào cần dùng dữ liệu cá nhân
     console.warn('LLM analysis failed, falling back to local engine:', err);
   }
 
-  return buildLocalAnalysisAndPlan(email, settings.strictPiiApproval);
+  return buildLocalAnalysisAndPlan(email, settings.strictPiiApproval, deepMode, profile);
 }
 
 // ---------- Sub-Agent Execution (Generates Real Deliverables) ----------
@@ -430,12 +571,43 @@ function buildLocalSubAgentArtifact(
   const gpa = approvedFields?.gpa || profile.gpa;
   const drl = approvedFields?.drlScore || profile.drlScore;
 
+  // Attachment Deep-Auditor Artifact
+  if (agent.roleType === 'verifier') {
+    const insights = analysis?.attachmentInsights || [];
+    const blocks = insights.map((ins, i) => {
+      const matchLine = ins.matchedStudentNote ? `\n- **🎯 Đối chiếu hồ sơ của bạn:** ${ins.matchedStudentNote}` : '';
+      const dlLines =
+        ins.deadlinesFound.length > 0
+          ? `\n- **⏰ Mốc thời gian ẩn trong tệp:**\n${ins.deadlinesFound.map((d) => `  - ${d}`).join('\n')}`
+          : '';
+      const taskLines =
+        ins.extractedTasks.length > 0
+          ? `\n- **📌 Yêu cầu/Quy định bóc tách được:**\n${ins.extractedTasks.map((t) => `  - [ ] ${t}`).join('\n')}`
+          : '';
+      return `### ${i + 1}. Tệp \`${ins.filename}\`\n- **Tóm tắt:** ${ins.summary}${matchLine}${dlLines}${taskLines}`;
+    });
+
+    return {
+      type: 'markdown',
+      title: `Báo cáo Bóc tách Chuyên sâu ${insights.length} Tệp đính kèm`,
+      content: `# Báo cáo Rà soát Nội dung Tệp đính kèm\n\n${
+        blocks.join('\n\n') || 'Không phát hiện nội dung văn bản bổ sung trong tệp đính kèm.'
+      }`,
+    };
+  }
+
   if (agent.roleType === 'calendar_scheduler') {
+    const extraDeadlines = (analysis?.attachmentInsights || [])
+      .flatMap((i) => i.deadlinesFound)
+      .slice(0, 4)
+      .join('\n- ');
     const ics = generateIcsContent({
       title: email.subject,
-      description: `${analysis?.problemStatement || email.snippet}\nNgười gửi: ${email.fromName} (${email.fromEmail})`,
+      description: `${analysis?.problemStatement || email.snippet}\nNgười gửi: ${email.fromName} (${
+        email.fromEmail
+      })${extraDeadlines ? `\nCác mốc phụ từ file đính kèm:\n- ${extraDeadlines}` : ''}`,
       deadlineIso: analysis?.deadline.isoDate,
-      location: analysis?.category === 'su_kien' ? 'Hội trường D201 - FTU (91 Chùa Láng)' : 'Cổng thông tin & Email FTU',
+      location: 'Trường Đại học Ngoại thương (FTU)',
     });
     return {
       type: 'ics_calendar',
@@ -443,80 +615,75 @@ function buildLocalSubAgentArtifact(
       content: ics,
       metadata: {
         eventStartIso: analysis?.deadline.isoDate,
-        eventLocation: analysis?.category === 'su_kien' ? 'Hội trường D201 - FTU' : 'Online / FTU Portal',
+        eventLocation: 'Trường Đại học Ngoại thương (FTU)',
       },
     };
   }
 
   if (agent.roleType === 'document_drafter') {
+    const reqList = (analysis?.keyRequirements || [])
+      .map((r, i) => `${i + 1}. [ ] ${r}`)
+      .join('\n');
+    const attNotes = (analysis?.attachmentInsights || [])
+      .flatMap((i) => i.extractedTasks.map((t) => `- (${i.filename}) ${t}`))
+      .join('\n');
+
     return {
       type: 'markdown',
-      title: 'Đề cương Tiểu luận KTE309 (Chuẩn APA 7th - FTU)',
-      content: `# Đề cương Tiểu luận: Tác động của EVFTA đến Xuất khẩu Nông sản/Dệt may Việt Nam (2020–2026)
+      title: `Kế hoạch & Đề cương thực hiện: ${email.subject.slice(0, 55)}`,
+      content: `# Kế hoạch & Đề cương thực hiện: ${email.subject}
 
-**Thông số chuẩn FTU:** 12–15 trang A4 | Times New Roman 13 | Trích dẫn APA 7th | Turnitin < 20%
+**Người gửi:** ${email.fromName} (\`${email.fromEmail}\`)
+**Hạn chót:** ${analysis?.deadline.displayText || 'Không nêu rõ'}
 
-## Cấu trúc khuyến nghị
-1. **Lời mở đầu (1.5 trang)**
-   - Tính cấp thiết của nghiên cứu sau 6 năm thực thi EVFTA (2020–2026).
-   - Mục tiêu, đối tượng, phạm vi và phương pháp nghiên cứu định lượng + phân tích dữ liệu thứ cấp (Tổng cục Hải quan, Eurostat).
-2. **Chương 1: Cơ sở lý luận & Cam kết thuế quan trong EVFTA (3 trang)**
-   - Lộ trình cắt giảm thuế quan đối với nhóm hàng nông sản/dệt may.
-   - Quy tắc xuất xứ (Rules of Origin) và hàng rào kỹ thuật (SPS, TBT, CBAM/EUDR).
-3. **Chương 2: Thực trạng xuất khẩu Việt Nam sang EU giai đoạn 2020–2026 (5 trang)**
-   - Phân tích kim ngạch, tốc độ tăng trưởng và tỷ lệ tận dụng ưu đãi C/O mẫu EUR.1.
-   - Điểm nghẽn: Chi phí tuân thủ xanh, truy xuất nguồn gốc, năng lực doanh nghiệp SME.
-4. **Chương 3: Giải pháp & Khuyến nghị cho doanh nghiệp Việt Nam (3.5 trang)**
-   - Tối ưu chuỗi cung ứng đáp ứng quy tắc xuất xứ.
-   - Chuyển đổi xanh và số hóa quản trị xuất khẩu.
-5. **Kết luận & Danh mục Tài liệu tham khảo chuẩn APA 7th (1.5 trang)**
+## 1. Mục tiêu & Yêu cầu cốt lõi
+${analysis?.problemStatement || email.snippet}
 
-## Checklist kiểm tra trước khi nộp (trước ${analysis?.deadline.displayText || 'deadline'})
-- [ ] Chạy kiểm tra đạo văn Turnitin (< 20%) và xuất biên bản PDF.
-- [ ] Xuất bài tiểu luận sang định dạng PDF đúng quy ước đặt tên file của lớp.
-- [ ] Nộp file lên FTU E-Learning và gửi email xác nhận cho giảng viên.`,
+## 2. Danh sách yêu cầu bóc tách từ Email & Tệp đính kèm
+${reqList || '1. [ ] Rà soát kỹ nội dung email và hoàn thành đúng tiến độ.'}
+${attNotes ? `\n## 3. Quy định chi tiết từ tệp đính kèm\n${attNotes}\n` : ''}
+## 4. Các bước triển khai đề xuất
+- [ ] Chuẩn bị khung nội dung / tài liệu bám sát toàn bộ yêu cầu trên.
+- [ ] Kiểm tra lại định dạng, quy tắc đặt tên tệp và mốc thời gian nộp bài.
+- [ ] Nộp bài / gửi email xác nhận trước hạn chót **${analysis?.deadline.displayText || 'quy định'}**.`,
     };
   }
 
   if (agent.roleType === 'email_composer' || agent.roleType === 'form_preparer') {
-    let draftSubject = `Re: ${email.subject}`;
-    if (analysis?.category === 'hoc_bong_ctct') {
-      draftSubject = `[XAC NHAN HB KKHT] - ${studentId} - ${fullName}`;
-    } else if (analysis?.category === 'dao_tao') {
-      draftSubject = `[DE NGHI MO LOP HK2] - ${studentId} - ${fullName}`;
-    } else if (analysis?.category === 'hoc_thuat') {
-      draftSubject = `[NOP TIEU LUAN KTE309] - ${studentId} - ${fullName} - ${className}`;
-    } else if (analysis?.category === 'tai_chinh') {
-      draftSubject = `[DOI CHIEU HOC PHI HK1] - ${studentId} - ${fullName}`;
-    }
+    const draftSubject = `Re: ${email.subject}`;
+    const displayName = fullName || '[Họ và tên]';
+    const displayMssv = studentId || '[MSSV]';
+    const displayFaculty = faculty || '[Khoa/Viện]';
+    const displayClass = className || '[Lớp hành chính]';
 
     const piiBlockLines: string[] = [
-      `- Họ và tên: ${fullName}`,
-      `- Mã số sinh viên (MSSV): ${studentId}`,
-      `- Khoa / Viện: ${faculty}`,
-      `- Lớp hành chính: ${className}`,
+      `- Họ và tên: ${displayName}`,
+      `- Mã số sinh viên (MSSV): ${displayMssv}`,
+      `- Khoa / Viện: ${displayFaculty}`,
+      `- Lớp hành chính: ${displayClass}`,
     ];
-    if (agent.sensitiveFields.includes('phone')) piiBlockLines.push(`- Số điện thoại liên hệ: ${phone}`);
-    if (agent.sensitiveFields.includes('citizenId')) piiBlockLines.push(`- Số CCCD: ${citizenId}`);
-    if (agent.sensitiveFields.includes('gpa')) piiBlockLines.push(`- GPA học kỳ: ${gpa}`);
-    if (agent.sensitiveFields.includes('drlScore')) piiBlockLines.push(`- Điểm rèn luyện: ${drl}`);
-    if (agent.sensitiveFields.includes('bankAccount')) piiBlockLines.push(`- Tài khoản ngân hàng: ${bankAccount}`);
+    if (agent.sensitiveFields.includes('phone') && phone) piiBlockLines.push(`- Số điện thoại liên hệ: ${phone}`);
+    if (agent.sensitiveFields.includes('citizenId') && citizenId) piiBlockLines.push(`- Số CCCD: ${citizenId}`);
+    if (agent.sensitiveFields.includes('gpa') && gpa) piiBlockLines.push(`- GPA: ${gpa}`);
+    if (agent.sensitiveFields.includes('drlScore') && drl) piiBlockLines.push(`- Điểm rèn luyện: ${drl}`);
+    if (agent.sensitiveFields.includes('bankAccount') && bankAccount.replace('-', '').trim()) {
+      piiBlockLines.push(`- Tài khoản ngân hàng: ${bankAccount}`);
+    }
 
     const body = `Kính gửi ${email.fromName},
 
-Em là ${fullName}, sinh viên lớp ${className} (${faculty}), Trường Đại học Ngoại thương.
+Em là ${displayName}, sinh viên lớp ${displayClass} (${displayFaculty}), Trường Đại học Ngoại thương.
 
-Căn cứ theo thông báo "${email.subject}", em xin gửi email này để xác nhận và cung cấp đầy đủ thông tin theo yêu cầu của Quý Phòng/Thầy Cô như sau:
+Căn cứ theo nội dung email "${email.subject}", em xin gửi email này để phản hồi và cung cấp các thông tin theo yêu cầu như sau:
 
 ${piiBlockLines.join('\n')}
 
-Em đã kiểm tra kỹ các thông tin trên là hoàn toàn chính xác. Kính mong Quý Phòng/Thầy Cô xem xét và xác nhận giúp em.
+Kính mong Quý Phòng/Thầy Cô xem xét và xác nhận giúp em.
 
 Em xin trân trọng cảm ơn!
 
 Trân trọng,
-${fullName}
-MSSV: ${studentId} | SĐT: ${phone}`;
+${displayName}${studentId ? `\nMSSV: ${studentId}` : ''}${phone ? ` | SĐT: ${phone}` : ''}`;
 
     return {
       type: 'email_draft',
@@ -536,12 +703,14 @@ MSSV: ${studentId} | SĐT: ${phone}`;
 
   return {
     type: 'checklist',
-    title: `Báo cáo phân tích & Checklist hành động`,
+    title: analysis?.deepAnalyzed
+      ? `Checklist Chuyên sâu (Đã hợp nhất Email + Đính kèm)`
+      : `Báo cáo phân tích & Checklist hành động`,
     content: `### Phân tích bài toán
 ${analysis?.problemStatement || email.snippet}
 
 ### Mốc thời gian quan trọng
-- **Deadline:** ${analysis?.deadline.displayText || 'Không nêu rõ'} ${
+- **Deadline chính:** ${analysis?.deadline.displayText || 'Không nêu rõ'} ${
       analysis?.deadline.urgencyNote ? `(${analysis.deadline.urgencyNote})` : ''
     }
 - **Đơn vị gửi:** ${email.fromName} (\`${email.fromEmail}\`)
@@ -567,7 +736,6 @@ export async function executeSubAgentTask(params: {
 }): Promise<SubAgentArtifact> {
   const { email, agent, profile, settings, approvedFields } = params;
 
-  // Calendar scheduler always produces valid deterministic .ics
   if (agent.roleType === 'calendar_scheduler') {
     return buildLocalSubAgentArtifact(email, agent, profile, approvedFields);
   }
@@ -578,6 +746,8 @@ export async function executeSubAgentTask(params: {
         .join('\n')
     : 'KHÔNG được phép sử dụng dữ liệu cá nhân nhạy cảm trong task này.';
 
+  const attachmentContext = buildAttachmentsPromptSection(email);
+
   const prompt = `Bạn là Sub-Agent "${agent.name}" (${agent.roleLabel}) trong hệ thống FTU Email AI Agent.
 Nhiệm vụ của bạn: ${agent.objective}
 
@@ -586,10 +756,13 @@ Thông tin Email gốc:
 - Tiêu đề: ${email.subject}
 - Nội dung: ${email.body}
 
+Nội dung các tệp đính kèm đã bóc tách:
+${attachmentContext}
+
 Dữ liệu cá nhân ĐÃ ĐƯỢC NGƯỜI DÙNG PHÊ DUYỆT sử dụng:
 ${approvedDataSummary}
 
-Hãy tạo kết quả đầu ra hoàn chỉnh, thực tế, chuyên nghiệp bằng tiếng Việt (nếu là email draft thì viết chuẩn văn phong sinh viên FTU kính gửi thầy cô/phòng ban; nếu là checklist/đề cương thì trình bày Markdown rõ ràng). Không giải thích thừa.`;
+Hãy tạo kết quả đầu ra hoàn chỉnh, thực tế, chuyên nghiệp bằng tiếng Việt (bám sát chi tiết trong file đính kèm nếu có; nếu là email draft thì viết chuẩn văn phong sinh viên FTU kính gửi thầy cô/phòng ban; nếu là checklist/đề cương/báo cáo bóc tách thì trình bày Markdown rõ ràng). Không giải thích thừa.`;
 
   try {
     const llmRes = await runActiveLLM(settings, prompt, false);

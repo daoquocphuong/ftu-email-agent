@@ -18,6 +18,7 @@ import {
   Paperclip,
   Play,
   RefreshCw,
+  ScanSearch,
   Search,
   Settings,
   ShieldAlert,
@@ -28,6 +29,8 @@ import {
 import { useMemo, useState } from 'react';
 import { AddEmailModal } from './components/AddEmailModal';
 import { ApprovalCard } from './components/ApprovalModal';
+import { AttachmentInspector } from './components/AttachmentInspector';
+import { DirectEmailConnectPanel } from './components/DirectEmailConnectPanel';
 import {
   CATEGORY_META,
   EMAIL_STATUS_META,
@@ -55,12 +58,14 @@ export function App() {
     approvals,
     auditLogs,
     isSyncing,
+    hasSessionImapAuth,
     gmailError,
     imapError,
     syncSuccess,
     isBatchRunning,
     analyzeAndOrchestrateEmail,
     analyzeAllUnprocessed,
+    attachFilesToEmail,
     runSpawnedSubAgents,
     approveRequest,
     rejectRequest,
@@ -69,9 +74,9 @@ export function App() {
     connectAndSyncGmail,
     disconnectGmail,
     syncImapEmails,
+    quickSyncActiveEmail,
     pushDraftToGmail,
-    clearDemoEmails,
-    resetDemoWorkspace,
+    clearAllLocalEmails,
   } = orchestrator;
 
   const [activeTab, setActiveTab] = useState<NavTab>('workspace');
@@ -222,11 +227,15 @@ export function App() {
           </div>
           <div className="flex items-center gap-2 px-1 text-xs text-slate-500">
             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-rose-100 font-bold text-rose-800 text-[11px]">
-              {profile.fullName.slice(0, 1)}
+              {(profile.fullName || settings.gmailConnectedEmail || settings.imapEmail || 'F').slice(0, 1).toUpperCase()}
             </div>
             <div className="min-w-0">
-              <div className="truncate font-semibold text-slate-800">{profile.fullName}</div>
-              <div className="truncate text-[11px] text-slate-500">{profile.studentId} • FTU</div>
+              <div className="truncate font-semibold text-slate-800">
+                {profile.fullName || settings.gmailConnectedEmail || settings.imapEmail || 'Chưa kết nối Email'}
+              </div>
+              <div className="truncate text-[11px] text-slate-500">
+                {profile.studentId ? `${profile.studentId} • FTU` : 'Hồ sơ FTU cục bộ'}
+              </div>
             </div>
           </div>
         </div>
@@ -256,6 +265,22 @@ export function App() {
                 {pendingApprovals.length} yêu cầu chờ phê duyệt
               </button>
             )}
+            <button
+              type="button"
+              disabled={isSyncing}
+              onClick={async () => {
+                const synced = await quickSyncActiveEmail();
+                if (!synced) setActiveTab('settings');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
+              {isSyncing
+                ? 'Đang tải Email...'
+                : settings.gmailConnectedEmail || hasSessionImapAuth
+                ? 'Đồng bộ Email mới'
+                : 'Kết nối Email FTU'}
+            </button>
             <button
               type="button"
               onClick={() => setShowAddEmailModal(true)}
@@ -290,7 +315,21 @@ export function App() {
         {/* Tab Views */}
         <div className="flex-1 p-4 sm:p-6">
           {/* ================= WORKSPACE TAB ================= */}
-          {activeTab === 'workspace' && (
+          {activeTab === 'workspace' && emails.length === 0 && (
+            <DirectEmailConnectPanel
+              settings={settings}
+              defaultFtuEmail={profile.ftuEmail}
+              isSyncing={isSyncing}
+              gmailError={gmailError}
+              imapError={imapError}
+              onUpdateSettings={setSettings}
+              onConnectGmail={connectAndSyncGmail}
+              onSyncImap={syncImapEmails}
+              onOpenManualModal={() => setShowAddEmailModal(true)}
+            />
+          )}
+
+          {activeTab === 'workspace' && emails.length > 0 && (
             <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
               {/* Left Column: Email List */}
               <div className="xl:col-span-4 flex flex-col rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-xs">
@@ -388,6 +427,12 @@ export function App() {
                                 {countdown.text}
                               </span>
                             )}
+                            {email.attachments && email.attachments.length > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 border border-indigo-200">
+                                <Paperclip className="h-2.5 w-2.5" />
+                                {email.attachments.length} tệp
+                              </span>
+                            )}
                           </div>
                         </button>
                       );
@@ -410,13 +455,11 @@ export function App() {
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2 mb-1.5">
                             <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600 uppercase">
-                              {selectedEmail.source === 'demo'
-                                ? 'FTU Demo'
-                                : selectedEmail.source === 'gmail'
+                              {selectedEmail.source === 'gmail'
                                 ? 'Gmail API'
                                 : selectedEmail.source === 'imap'
-                                ? 'IMAP'
-                                : 'Thủ công'}
+                                ? 'IMAP FTU'
+                                : 'Nhập thủ công'}
                             </span>
                             <span
                               className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -439,7 +482,7 @@ export function App() {
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setShowRawBody((v) => !v)}
@@ -451,11 +494,20 @@ export function App() {
                           <button
                             type="button"
                             disabled={selectedEmail.status === 'analyzing' || selectedEmail.status === 'running_agents'}
-                            onClick={() => analyzeAndOrchestrateEmail(selectedEmail.id)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-rose-800 disabled:opacity-60"
+                            onClick={() => analyzeAndOrchestrateEmail(selectedEmail.id, { deepMode: false })}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-800 transition hover:bg-rose-100 disabled:opacity-60"
                           >
                             <Sparkles className="h-4 w-4" />
-                            {selectedEmail.analysis ? 'Phân tích & Chạy lại AI' : 'Phân tích & Sinh Sub-Agent'}
+                            Phân tích nhanh
+                          </button>
+                          <button
+                            type="button"
+                            disabled={selectedEmail.status === 'analyzing' || selectedEmail.status === 'running_agents'}
+                            onClick={() => analyzeAndOrchestrateEmail(selectedEmail.id, { deepMode: true })}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-rose-800 disabled:opacity-60"
+                          >
+                            <ScanSearch className="h-4 w-4" />
+                            Phân tích kỹ hơn (+ File đính kèm)
                           </button>
                         </div>
                       </div>
@@ -465,22 +517,19 @@ export function App() {
                           <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-700">
                             {selectedEmail.body}
                           </pre>
-                          {selectedEmail.attachments && selectedEmail.attachments.length > 0 && (
-                            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70">
-                              <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-                              {selectedEmail.attachments.map((att) => (
-                                <span
-                                  key={att}
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700"
-                                >
-                                  {att}
-                                </span>
-                              ))}
-                            </div>
-                          )}
                         </div>
                       )}
                     </div>
+
+                    {/* Attachment Inspector & Deep Extraction Panel */}
+                    <AttachmentInspector
+                      attachments={selectedEmail.attachments || []}
+                      insights={selectedEmail.analysis?.attachmentInsights}
+                      deepAnalyzed={selectedEmail.analysis?.deepAnalyzed}
+                      isBusy={selectedEmail.status === 'analyzing' || selectedEmail.status === 'running_agents'}
+                      onUploadFiles={(files) => attachFilesToEmail(selectedEmail.id, files)}
+                      onRunDeepAnalysis={() => analyzeAndOrchestrateEmail(selectedEmail.id, { deepMode: true })}
+                    />
 
                     {/* AI Analysis Result Panel */}
                     {selectedEmail.analysis ? (
@@ -493,6 +542,11 @@ export function App() {
                             <div>
                               <h4 className="text-sm font-bold text-slate-900">
                                 Bước 1: Kết quả Phân tích Công việc & Deadline
+                                {selectedEmail.analysis.deepAnalyzed && (
+                                  <span className="ml-2 rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                                    CHUYÊN SÂU + ĐÍNH KÈM
+                                  </span>
+                                )}
                               </h4>
                               <p className="text-[11px] text-slate-500">
                                 Engine: <span className="font-mono">{selectedEmail.analysis.engineUsed}</span>
@@ -611,14 +665,24 @@ export function App() {
                             Nhấn nút bên dưới để AI kiểm tra xem email có công việc/deadline không và tự động sinh các Sub-Agent chuyên trách.
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => analyzeAndOrchestrateEmail(selectedEmail.id)}
-                          className="inline-flex items-center gap-2 rounded-xl bg-rose-700 px-5 py-2.5 text-xs font-bold text-white hover:bg-rose-800"
-                        >
-                          <Play className="h-4 w-4" />
-                          Bắt đầu Phân tích & Sinh Sub-Agent
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => analyzeAndOrchestrateEmail(selectedEmail.id, { deepMode: false })}
+                            className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-100"
+                          >
+                            <Play className="h-4 w-4" />
+                            Phân tích nhanh
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => analyzeAndOrchestrateEmail(selectedEmail.id, { deepMode: true })}
+                            className="inline-flex items-center gap-2 rounded-xl bg-rose-700 px-5 py-2.5 text-xs font-bold text-white hover:bg-rose-800"
+                          >
+                            <ScanSearch className="h-4 w-4" />
+                            Phân tích kỹ hơn (+ Rà soát File đính kèm)
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -885,8 +949,7 @@ export function App() {
               onConnectGmail={connectAndSyncGmail}
               onDisconnectGmail={disconnectGmail}
               onSyncImap={syncImapEmails}
-              onClearDemoEmails={clearDemoEmails}
-              onResetDemo={resetDemoWorkspace}
+              onClearAllEmails={clearAllLocalEmails}
               onOpenInbox={() => setActiveTab('workspace')}
               isSyncing={isSyncing}
               gmailError={gmailError}
@@ -904,7 +967,7 @@ export function App() {
             const newId = addManualEmail(input);
             setSelectedEmailId(newId);
             setActiveTab('workspace');
-            setTimeout(() => analyzeAndOrchestrateEmail(newId), 120);
+            setTimeout(() => analyzeAndOrchestrateEmail(newId, { deepMode: true }), 120);
           }}
           onImportEml={async (file) => {
             const newId = await importEmlFile(file);

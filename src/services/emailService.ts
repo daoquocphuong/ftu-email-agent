@@ -1,4 +1,5 @@
-import type { EmailMessage } from '../types/agent';
+import type { EmailAttachment, EmailMessage } from '../types/agent';
+import { base64ToArrayBuffer } from './attachmentParser';
 
 declare global {
   interface Window {
@@ -131,6 +132,52 @@ function extractBodyFromPayload(payload: any): string {
     }
   }
   return '';
+}
+
+function extractAttachmentsFromPayload(payload: any, gmailMessageId: string): EmailAttachment[] {
+  const results: EmailAttachment[] = [];
+  const walk = (part: any) => {
+    if (!part) return;
+    if (part.filename && part.filename.trim() && part.body?.attachmentId) {
+      results.push({
+        id: `gmail-att-${gmailMessageId}-${results.length + 1}`,
+        filename: part.filename.trim(),
+        mimeType: part.mimeType || 'application/octet-stream',
+        sizeBytes: typeof part.body.size === 'number' ? part.body.size : undefined,
+        gmailMessageId,
+        gmailAttachmentId: part.body.attachmentId,
+        extractionStatus: 'pending',
+      });
+    }
+    if (Array.isArray(part.parts)) {
+      part.parts.forEach(walk);
+    }
+  };
+  walk(payload);
+  return results;
+}
+
+export async function downloadGmailAttachmentBuffer(
+  accessToken: string,
+  gmailMessageId: string,
+  gmailAttachmentId: string
+): Promise<ArrayBuffer> {
+  const res = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+      gmailMessageId
+    )}/attachments/${encodeURIComponent(gmailAttachmentId)}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseGoogleApiError(res, 'Không thể tải tệp đính kèm từ Gmail'));
+  }
+  const data = await res.json();
+  if (!data.data) {
+    throw new Error('Tệp đính kèm Gmail không có dữ liệu.');
+  }
+  return base64ToArrayBuffer(data.data);
 }
 
 function parseFromHeader(raw: string): { name: string; email: string } {
@@ -319,6 +366,7 @@ export async function fetchGmailMessages(params: {
       const dateRaw = getHeader('Date');
       const toEmail = getHeader('To') || '';
       const body = extractBodyFromPayload(data.payload) || data.snippet || '';
+      const attachments = extractAttachmentsFromPayload(data.payload, data.id);
 
       const msg: EmailMessage = {
         id: `gmail-${data.id}`,
@@ -330,6 +378,7 @@ export async function fetchGmailMessages(params: {
         receivedAt: dateRaw ? new Date(dateRaw).toISOString() : new Date().toISOString(),
         snippet: data.snippet || body.slice(0, 140),
         body,
+        attachments,
         isUnread: Array.isArray(data.labelIds) && data.labelIds.includes('UNREAD'),
         status: 'unprocessed',
         subAgents: [],
@@ -448,6 +497,16 @@ export async function fetchFromImapBridge(params: {
     receivedAt: e.received_at || new Date().toISOString(),
     snippet: (e.body || '').slice(0, 160),
     body: e.body || '',
+    attachments: Array.isArray(e.attachments)
+      ? e.attachments.map((att: any, aIdx: number) => ({
+          id: `imap-att-${idx}-${aIdx}-${Date.now()}`,
+          filename: att.filename || `attachment-${aIdx + 1}`,
+          mimeType: att.mime_type || 'application/octet-stream',
+          sizeBytes: att.size_bytes,
+          base64Data: att.base64_data,
+          extractionStatus: 'pending' as const,
+        }))
+      : [],
     isUnread: true,
     status: 'unprocessed' as const,
     subAgents: [],

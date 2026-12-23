@@ -9,6 +9,7 @@ import {
   FileText,
   Lock,
   Mail,
+  ScanSearch,
   Send,
   ShieldAlert,
   Sparkles,
@@ -37,6 +38,8 @@ function getRoleIcon(roleType: SpawnedSubAgent['roleType']) {
       return FileText;
     case 'form_preparer':
       return ShieldAlert;
+    case 'verifier':
+      return ScanSearch;
     default:
       return Bot;
   }

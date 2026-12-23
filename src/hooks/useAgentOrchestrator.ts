@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { DEFAULT_APP_SETTINGS, DEFAULT_STUDENT_PROFILE, FTU_DEMO_EMAILS } from '../data/ftuDemoEmails';
+import { DEFAULT_APP_SETTINGS, EMPTY_STUDENT_PROFILE } from '../data/ftuDemoEmails';
+import {
+  base64ToArrayBuffer,
+  extractTextFromFileBuffer,
+  normalizeLegacyAttachments,
+  parseUploadedAttachmentFile,
+} from '../services/attachmentParser';
 import {
   clearCachedGmailToken,
   connectGoogleGmailOAuth,
   createGmailDraft,
+  downloadGmailAttachmentBuffer,
   fetchFromImapBridge,
   fetchGmailMessages,
   getCachedGmailToken,
@@ -14,6 +21,7 @@ import type {
   AppSettings,
   ApprovalRequest,
   AuditLogEntry,
+  EmailAttachment,
   EmailMessage,
   FTUStudentProfile,
   SpawnedSubAgent,
@@ -40,24 +48,44 @@ function loadJson<T>(key: string, fallback: T): T {
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function loadRealEmailsOnly(): EmailMessage[] {
+  const stored = loadJson<any[]>(STORAGE_KEYS.emails, []);
+  return stored
+    .filter((e) => e && e.source !== 'demo' && !String(e.id || '').startsWith('ftu-mail-'))
+    .map((e) => ({
+      ...e,
+      attachments: normalizeLegacyAttachments(e.attachments),
+    }));
+}
+
+function loadRealProfile(): FTUStudentProfile {
+  const stored = loadJson<Partial<FTUStudentProfile>>(STORAGE_KEYS.profile, {});
+  // Strip old hardcoded demo student profile if user never edited it
+  if (stored.studentId === '2311110042' && stored.fullName === 'Nguyễn Minh Anh') {
+    return { ...EMPTY_STUDENT_PROFILE };
+  }
+  return { ...EMPTY_STUDENT_PROFILE, ...stored };
+}
+
 export function useAgentOrchestrator() {
-  const [emails, setEmails] = useState<EmailMessage[]>(() => loadJson(STORAGE_KEYS.emails, FTU_DEMO_EMAILS));
-  const [profile, setProfile] = useState<FTUStudentProfile>(() =>
-    loadJson(STORAGE_KEYS.profile, DEFAULT_STUDENT_PROFILE)
-  );
+  const [emails, setEmails] = useState<EmailMessage[]>(loadRealEmailsOnly);
+  const [profile, setProfile] = useState<FTUStudentProfile>(loadRealProfile);
   const [settings, setSettingsState] = useState<AppSettings>(() => ({
     ...DEFAULT_APP_SETTINGS,
     ...loadJson<Partial<AppSettings>>(STORAGE_KEYS.settings, {}),
   }));
-  const [approvals, setApprovals] = useState<ApprovalRequest[]>(() => loadJson(STORAGE_KEYS.approvals, []));
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>(() => {
+    const stored = loadJson<ApprovalRequest[]>(STORAGE_KEYS.approvals, []);
+    return stored.filter((a) => !String(a.emailId || '').startsWith('ftu-mail-'));
+  });
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() =>
     loadJson(STORAGE_KEYS.auditLogs, [
       {
         id: 'audit-init',
         timestamp: new Date().toISOString(),
         actor: 'orchestrator',
-        action: 'Khởi động FTU Email Multi-Agent',
-        detail: 'Hệ thống sẵn sàng đọc email FTU, trích xuất deadline và bảo vệ dữ liệu cá nhân (HITL).',
+        action: 'Khởi động FTU Email Multi-Agent (Chế độ Email thật)',
+        detail: 'Sẵn sàng kết nối trực tiếp Email FTU (Gmail OAuth / IMAP), phân tích file đính kèm và bảo vệ dữ liệu cá nhân (HITL).',
         severity: 'info',
       },
     ])
@@ -69,6 +97,9 @@ export function useAgentOrchestrator() {
     null
   );
   const [isBatchRunning, setIsBatchRunning] = useState(false);
+  // Keep IMAP app password strictly in memory for the current tab session (never persisted to localStorage)
+  const sessionImapPasswordRef = useRef<string>('');
+  const [hasSessionImapAuth, setHasSessionImapAuth] = useState(false);
 
   // Refs to access latest state inside async workflows
   const emailsRef = useRef(emails);
@@ -265,8 +296,103 @@ export function useAgentOrchestrator() {
     [appendAudit, updateEmail, updateSubAgent]
   );
 
+  const extractAllAttachmentsForEmail = useCallback(
+    async (email: EmailMessage): Promise<EmailAttachment[]> => {
+      const list = email.attachments || [];
+      if (list.length === 0) return [];
+
+      const updatedList: EmailAttachment[] = [...list];
+
+      for (let i = 0; i < updatedList.length; i++) {
+        const att = updatedList[i];
+        if (att.extractionStatus === 'extracted' && att.extractedText?.trim()) {
+          continue;
+        }
+
+        // Mark extracting
+        updatedList[i] = { ...att, extractionStatus: 'extracting', extractionNote: 'Đang đọc và bóc tách nội dung...' };
+        updateEmail(email.id, (e) => ({ ...e, attachments: [...updatedList] }));
+
+        await delay(220);
+
+        // 1. Pre-populated text (demo attachments)
+        if (att.extractedText && att.extractedText.trim()) {
+          updatedList[i] = {
+            ...att,
+            extractionStatus: 'extracted',
+            extractionNote: 'Đã bóc tách toàn bộ nội dung tệp đính kèm',
+          };
+          updateEmail(email.id, (e) => ({ ...e, attachments: [...updatedList] }));
+          continue;
+        }
+
+        // 2. Base64 binary payload (IMAP bridge)
+        if (att.base64Data) {
+          const buffer = base64ToArrayBuffer(att.base64Data);
+          const parsed = await extractTextFromFileBuffer(att.filename, att.mimeType, buffer);
+          updatedList[i] = {
+            ...att,
+            extractedText: parsed.text,
+            extractionStatus: parsed.status,
+            extractionNote: parsed.note,
+          };
+          updateEmail(email.id, (e) => ({ ...e, attachments: [...updatedList] }));
+          continue;
+        }
+
+        // 3. Gmail API attachment download
+        if (att.gmailMessageId && att.gmailAttachmentId) {
+          const token = getCachedGmailToken();
+          if (!token) {
+            updatedList[i] = {
+              ...att,
+              extractionStatus: 'error',
+              extractionNote: 'Cần kết nối lại Gmail OAuth để tải tệp đính kèm này từ Gmail.',
+            };
+            updateEmail(email.id, (e) => ({ ...e, attachments: [...updatedList] }));
+            continue;
+          }
+          try {
+            const buffer = await downloadGmailAttachmentBuffer(
+              token,
+              att.gmailMessageId,
+              att.gmailAttachmentId
+            );
+            const parsed = await extractTextFromFileBuffer(att.filename, att.mimeType, buffer);
+            updatedList[i] = {
+              ...att,
+              extractedText: parsed.text,
+              extractionStatus: parsed.status,
+              extractionNote: parsed.note,
+            };
+          } catch (err: any) {
+            updatedList[i] = {
+              ...att,
+              extractionStatus: 'error',
+              extractionNote: err?.message || 'Không thể tải tệp đính kèm từ Gmail.',
+            };
+          }
+          updateEmail(email.id, (e) => ({ ...e, attachments: [...updatedList] }));
+          continue;
+        }
+
+        // 4. Metadata-only attachment without binary
+        updatedList[i] = {
+          ...att,
+          extractionStatus: 'unsupported',
+          extractionNote: 'Tệp này chưa có dữ liệu gốc. Hãy bấm "+ Đính kèm file" để tải file từ máy lên cho AI đọc.',
+        };
+        updateEmail(email.id, (e) => ({ ...e, attachments: [...updatedList] }));
+      }
+
+      return updatedList;
+    },
+    [updateEmail]
+  );
+
   const analyzeAndOrchestrateEmail = useCallback(
-    async (emailId: string) => {
+    async (emailId: string, options?: { deepMode?: boolean }) => {
+      const deepMode = Boolean(options?.deepMode);
       const target = emailsRef.current.find((e) => e.id === emailId);
       if (!target) return;
 
@@ -282,19 +408,39 @@ export function useAgentOrchestrator() {
 
       appendAudit({
         actor: 'orchestrator',
-        action: 'Bắt đầu phân tích Email FTU',
-        detail: `Đang quét công việc, deadline và dữ liệu nhạy cảm trong "${target.subject}".`,
+        action: deepMode ? 'Bắt đầu Phân tích CHUYÊN SÂU (+ File đính kèm)' : 'Bắt đầu phân tích Email FTU',
+        detail: deepMode
+          ? `Đang bóc tách ${target.attachments?.length || 0} tệp đính kèm và rà soát sâu công việc, deadline ẩn, quy định trong "${target.subject}".`
+          : `Đang quét công việc, deadline và dữ liệu nhạy cảm trong "${target.subject}".`,
         emailId,
         severity: 'info',
       });
 
-      await delay(350);
+      let enrichedTarget = target;
+      if (deepMode && target.attachments && target.attachments.length > 0) {
+        const extractedAtts = await extractAllAttachmentsForEmail(target);
+        enrichedTarget = { ...target, attachments: extractedAtts };
+        const okCount = extractedAtts.filter((a) => a.extractionStatus === 'extracted').length;
+        appendAudit({
+          actor: 'orchestrator',
+          action: `Đã bóc tách ${okCount}/${extractedAtts.length} tệp đính kèm`,
+          detail: extractedAtts.map((a) => `${a.filename} (${a.extractionStatus})`).join(', '),
+          emailId,
+          severity: okCount > 0 ? 'success' : 'warning',
+        });
+      } else {
+        await delay(300);
+      }
 
-      const { analysis, subAgents } = await analyzeEmailAndPlanAgents(target, settingsRef.current);
+      const { analysis, subAgents } = await analyzeEmailAndPlanAgents(enrichedTarget, settingsRef.current, {
+        deepMode,
+        profile: profileRef.current,
+      });
 
       if (!analysis.hasActionableTask) {
         updateEmail(emailId, (e) => ({
           ...e,
+          attachments: enrichedTarget.attachments,
           status: 'no_action',
           analysis,
           subAgents: [],
@@ -310,7 +456,7 @@ export function useAgentOrchestrator() {
       }
 
       const plannedEmail: EmailMessage = {
-        ...target,
+        ...enrichedTarget,
         isUnread: false,
         status: 'planned',
         analysis,
@@ -321,8 +467,10 @@ export function useAgentOrchestrator() {
 
       appendAudit({
         actor: 'orchestrator',
-        action: `Đã sinh ${subAgents.length} Sub-Agent chuyên trách`,
-        detail: `Deadline: ${analysis.deadline.displayText}. Danh sách Agent: ${subAgents.map((s) => s.name).join(', ')}.`,
+        action: `Đã sinh ${subAgents.length} Sub-Agent${deepMode ? ' (Chuyên sâu)' : ''}`,
+        detail: `Deadline: ${analysis.deadline.displayText}. Danh sách Agent: ${subAgents
+          .map((s) => s.name)
+          .join(', ')}.`,
         emailId,
         severity: 'info',
       });
@@ -331,7 +479,26 @@ export function useAgentOrchestrator() {
         await runSpawnedSubAgents(plannedEmail, subAgents);
       }
     },
-    [appendAudit, runSpawnedSubAgents, updateEmail]
+    [appendAudit, extractAllAttachmentsForEmail, runSpawnedSubAgents, updateEmail]
+  );
+
+  const attachFilesToEmail = useCallback(
+    async (emailId: string, files: File[]) => {
+      if (!files.length) return;
+      const parsedAtts = await Promise.all(files.map((f) => parseUploadedAttachmentFile(f)));
+      updateEmail(emailId, (e) => ({
+        ...e,
+        attachments: [...(e.attachments || []), ...parsedAtts],
+      }));
+      appendAudit({
+        actor: 'user',
+        action: `Đính kèm ${parsedAtts.length} tệp vào email`,
+        detail: `Đã bóc tách sẵn: ${parsedAtts.map((a) => `${a.filename} (${a.extractionStatus})`).join(', ')}`,
+        emailId,
+        severity: 'info',
+      });
+    },
+    [appendAudit, updateEmail]
   );
 
   const analyzeAllUnprocessed = useCallback(async () => {
@@ -484,7 +651,13 @@ export function useAgentOrchestrator() {
   );
 
   const addManualEmail = useCallback(
-    (input: { fromName: string; fromEmail: string; subject: string; body: string }) => {
+    (input: {
+      fromName: string;
+      fromEmail: string;
+      subject: string;
+      body: string;
+      attachments?: EmailAttachment[];
+    }) => {
       const newEmail: EmailMessage = {
         id: `manual-${Date.now()}`,
         source: 'manual',
@@ -495,6 +668,7 @@ export function useAgentOrchestrator() {
         receivedAt: new Date().toISOString(),
         snippet: input.body.trim().slice(0, 150),
         body: input.body.trim(),
+        attachments: input.attachments || [],
         isUnread: true,
         status: 'unprocessed',
         subAgents: [],
@@ -544,7 +718,11 @@ export function useAgentOrchestrator() {
           token = auth.accessToken;
           setSettings((s) => ({ ...s, gmailConnectedEmail: auth.emailAddress }));
         }
-        const fetched = await fetchGmailMessages({ accessToken: token, query, maxResults: 15 });
+        const authEmail = settingsRef.current.gmailConnectedEmail;
+        if (authEmail && !profileRef.current.ftuEmail) {
+          setProfile((p) => ({ ...p, ftuEmail: authEmail }));
+        }
+        const fetched = await fetchGmailMessages({ accessToken: token, query, maxResults: 20 });
         let addedCount = 0;
         setEmails((prev) => {
           const existingIds = new Set(prev.map((e) => e.id));
@@ -558,7 +736,7 @@ export function useAgentOrchestrator() {
           message:
             fetched.length === 0
               ? `Kết nối Gmail thành công (${settingsRef.current.gmailConnectedEmail || 'FTU'}), nhưng bộ lọc "${query}" không khớp email nào. Hãy thử bộ lọc "in:inbox" hoặc để trống.`
-              : `Đồng bộ Gmail thành công! Tìm thấy ${fetched.length} email (${addedCount} email mới thêm vào Hộp thư).`,
+              : `Đồng bộ Gmail thành công! Tải ${fetched.length} email (${addedCount} email mới).`,
         });
         appendAudit({
           actor: 'orchestrator',
@@ -566,8 +744,10 @@ export function useAgentOrchestrator() {
           detail: `Đã tải ${fetched.length} email từ Gmail API (${query}).`,
           severity: 'success',
         });
+        return fetched.length;
       } catch (err: any) {
         setGmailError(err?.message || 'Lỗi kết nối Gmail OAuth.');
+        return 0;
       } finally {
         setIsSyncing(false);
       }
@@ -584,16 +764,29 @@ export function useAgentOrchestrator() {
 
   const syncImapEmails = useCallback(
     async (emailAddr: string, appPassword: string) => {
+      const cleanEmail = emailAddr.trim();
+      const effectivePass = appPassword.trim() || sessionImapPasswordRef.current;
+      if (!cleanEmail || !effectivePass) {
+        setImapError('Vui lòng nhập Email FTU và Gmail App Password (16 ký tự).');
+        return 0;
+      }
+
       setIsSyncing(true);
       setImapError(null);
       setSyncSuccess(null);
       try {
         const fetched = await fetchFromImapBridge({
           bridgeUrl: settingsRef.current.imapBridgeUrl,
-          email: emailAddr,
-          appPassword,
-          limit: 15,
+          email: cleanEmail,
+          appPassword: effectivePass,
+          limit: 20,
         });
+        sessionImapPasswordRef.current = effectivePass;
+        setHasSessionImapAuth(true);
+        setSettings((s) => ({ ...s, imapEmail: cleanEmail }));
+        if (!profileRef.current.ftuEmail) {
+          setProfile((p) => ({ ...p, ftuEmail: cleanEmail }));
+        }
         let addedCount = 0;
         setEmails((prev) => {
           const existingIds = new Set(prev.map((e) => e.id));
@@ -604,26 +797,48 @@ export function useAgentOrchestrator() {
         setSyncSuccess({
           source: 'imap',
           count: fetched.length,
-          message: `Đồng bộ IMAP thành công từ ${emailAddr}! Tải về ${fetched.length} email (${addedCount} email mới).`,
+          message: `Đồng bộ IMAP thành công từ ${cleanEmail}! Tải về ${fetched.length} email (${addedCount} email mới).`,
         });
         appendAudit({
           actor: 'orchestrator',
           action: 'Đồng bộ IMAP FTU thành công',
-          detail: `Đã nạp ${fetched.length} email từ cầu nối Python IMAP.`,
+          detail: `Đã nạp ${fetched.length} email từ ${cleanEmail} qua cầu nối Python IMAP.`,
           severity: 'success',
         });
+        return fetched.length;
       } catch (err: any) {
         setImapError(err?.message || 'Không thể kết nối IMAP Bridge local.');
+        return 0;
       } finally {
         setIsSyncing(false);
       }
     },
-    [appendAudit]
+    [appendAudit, setSettings]
   );
 
-  const clearDemoEmails = useCallback(() => {
-    setEmails((prev) => prev.filter((e) => e.source !== 'demo'));
-  }, []);
+  const quickSyncActiveEmail = useCallback(async () => {
+    if (getCachedGmailToken() || settingsRef.current.gmailConnectedEmail) {
+      await connectAndSyncGmail('in:inbox');
+      return true;
+    }
+    if (settingsRef.current.imapEmail && sessionImapPasswordRef.current) {
+      await syncImapEmails(settingsRef.current.imapEmail, sessionImapPasswordRef.current);
+      return true;
+    }
+    return false;
+  }, [connectAndSyncGmail, syncImapEmails]);
+
+  const clearAllLocalEmails = useCallback(() => {
+    setEmails([]);
+    setApprovals([]);
+    setSyncSuccess(null);
+    appendAudit({
+      actor: 'user',
+      action: 'Xóa danh sách email lưu cục bộ',
+      detail: 'Đã làm sạch hộp thư cục bộ trên trình duyệt.',
+      severity: 'info',
+    });
+  }, [appendAudit]);
 
   const pushDraftToGmail = useCallback(
     async (to: string, subject: string, body: string) => {
@@ -643,21 +858,6 @@ export function useAgentOrchestrator() {
     [appendAudit]
   );
 
-  const resetDemoWorkspace = useCallback(() => {
-    setEmails(FTU_DEMO_EMAILS);
-    setApprovals([]);
-    setAuditLogs([
-      {
-        id: `audit-reset-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        actor: 'user',
-        action: 'Khôi phục dữ liệu mẫu FTU',
-        detail: 'Đã đặt lại 6 email mẫu Đại học Ngoại thương về trạng thái chưa xử lý.',
-        severity: 'info',
-      },
-    ]);
-  }, []);
-
   return {
     emails,
     profile,
@@ -667,12 +867,14 @@ export function useAgentOrchestrator() {
     approvals,
     auditLogs,
     isSyncing,
+    hasSessionImapAuth,
     gmailError,
     imapError,
     syncSuccess,
     isBatchRunning,
     analyzeAndOrchestrateEmail,
     analyzeAllUnprocessed,
+    attachFilesToEmail,
     runSpawnedSubAgents,
     approveRequest,
     rejectRequest,
@@ -681,8 +883,8 @@ export function useAgentOrchestrator() {
     connectAndSyncGmail,
     disconnectGmail,
     syncImapEmails,
+    quickSyncActiveEmail,
     pushDraftToGmail,
-    clearDemoEmails,
-    resetDemoWorkspace,
+    clearAllLocalEmails,
   };
 }
