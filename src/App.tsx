@@ -30,6 +30,7 @@ import { useMemo, useState } from 'react';
 import { AddEmailModal } from './components/AddEmailModal';
 import { ApprovalCard } from './components/ApprovalModal';
 import { AttachmentInspector } from './components/AttachmentInspector';
+import { DeepAnalysisPanel } from './components/DeepAnalysisPanel';
 import { DirectEmailConnectPanel } from './components/DirectEmailConnectPanel';
 import {
   CATEGORY_META,
@@ -507,7 +508,7 @@ export function App() {
                             className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-rose-800 disabled:opacity-60"
                           >
                             <ScanSearch className="h-4 w-4" />
-                            Phân tích kỹ hơn (+ File đính kèm)
+                            Phân tích kỹ hơn (4 Bước: File & Link)
                           </button>
                         </div>
                       </div>
@@ -529,6 +530,13 @@ export function App() {
                       isBusy={selectedEmail.status === 'analyzing' || selectedEmail.status === 'running_agents'}
                       onUploadFiles={(files) => attachFilesToEmail(selectedEmail.id, files)}
                       onRunDeepAnalysis={() => analyzeAndOrchestrateEmail(selectedEmail.id, { deepMode: true })}
+                    />
+
+                    {/* 4-Stage Deep Analysis Pipeline (Body -> Files & Links -> What & How -> Spawn Sub-Agents) */}
+                    <DeepAnalysisPanel
+                      stage={selectedEmail.deepStage}
+                      deepPlan={selectedEmail.analysis?.deepPlan}
+                      links={selectedEmail.extractedLinks}
                     />
 
                     {/* AI Analysis Result Panel */}

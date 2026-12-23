@@ -12,9 +12,15 @@ from __future__ import annotations
 
 import base64
 import email
+import html
 import imaplib
+import ipaddress
 import json
 import re
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.header import decode_header
 from email.utils import parseaddr, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -169,6 +175,81 @@ def fetch_imap_emails_core(
                 pass
 
 
+def _is_public_http_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return False
+    try:
+        ip_str = socket.gethostbyname(host)
+        ip_obj = ipaddress.ip_address(ip_str)
+        return not (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved)
+    except Exception:
+        return False
+
+
+def inspect_public_link(url: str) -> Dict[str, Any]:
+    clean_url = url.strip()
+    if not _is_public_http_url(clean_url):
+        return {"ok": False, "login_required": False, "title": "", "text": "URL không hợp lệ hoặc thuộc mạng nội bộ."}
+
+    fetch_url = clean_url
+    # For public Google Docs, try plain-text export first
+    gdoc_match = re.search(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]+)", clean_url)
+    if gdoc_match:
+        fetch_url = f"https://docs.google.com/document/d/{gdoc_match.group(1)}/export?format=txt"
+
+    req = urllib.request.Request(
+        fetch_url,
+        headers={"User-Agent": "Mozilla/5.0 (FTU-Email-Agent Link Inspector)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            final_url = resp.geturl().lower()
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            raw_bytes = resp.read(250_000)
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+
+            if any(k in final_url for k in ("accounts.google.com", "login.microsoftonline.com", "/login", "signin")):
+                return {
+                    "ok": True,
+                    "login_required": True,
+                    "title": urllib.parse.urlparse(clean_url).hostname or clean_url,
+                    "text": "Liên kết yêu cầu đăng nhập tài khoản (Google/Microsoft/FTU Portal) để xem nội dung.",
+                }
+
+            if "text/plain" in content_type:
+                return {
+                    "ok": True,
+                    "login_required": False,
+                    "title": urllib.parse.urlparse(clean_url).hostname or clean_url,
+                    "text": decoded.strip()[:4500],
+                }
+
+            title_match = re.search(r"<title[^>]*>([\s\S]*?)</title>", decoded, flags=re.I)
+            title = html.unescape(re.sub(r"\s+", " ", title_match.group(1)).strip()) if title_match else ""
+            text = html.unescape(_strip_html(decoded))[:4500]
+            return {
+                "ok": True,
+                "login_required": False,
+                "title": title or urllib.parse.urlparse(clean_url).hostname or clean_url,
+                "text": text,
+            }
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return {
+                "ok": True,
+                "login_required": True,
+                "title": urllib.parse.urlparse(clean_url).hostname or clean_url,
+                "text": f"Trang yêu cầu đăng nhập hoặc phân quyền (HTTP {exc.code}).",
+            }
+        return {"ok": False, "login_required": False, "title": "", "text": f"Không đọc được liên kết (HTTP {exc.code})."}
+    except Exception as exc:
+        return {"ok": False, "login_required": False, "title": "", "text": f"Không thể truy cập liên kết: {exc}"}
+
+
 class ImapBridgeHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self):
         origin = self.headers.get("Origin") or "*"
@@ -198,7 +279,19 @@ class ImapBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"detail": "Not found"})
 
     def do_POST(self):
-        if self.path.rstrip("/") != "/api/imap/fetch":
+        path = self.path.rstrip("/")
+        if path == "/api/link/inspect":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                req = json.loads(raw or "{}")
+                data = inspect_public_link(req.get("url", ""))
+                self._send_json(200, data)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "detail": f"Lỗi inspect link: {exc}"})
+            return
+
+        if path != "/api/imap/fetch":
             self._send_json(404, {"detail": "Endpoint not found"})
             return
 

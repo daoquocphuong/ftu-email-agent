@@ -70,6 +70,59 @@ export interface AttachmentInsight {
   matchedStudentNote?: string;
 }
 
+export type EmailLinkType =
+  | 'google_form'
+  | 'google_drive_doc'
+  | 'ftu_portal'
+  | 'meeting'
+  | 'external_web';
+
+export interface EmailLink {
+  id: string;
+  url: string;
+  domain: string;
+  type: EmailLinkType;
+  typeLabel: string;
+  contextSnippet: string;
+  isRelevantToTask: boolean;
+  relevanceReason: string;
+  fetchStatus: 'pending' | 'fetching' | 'fetched' | 'login_required' | 'unavailable';
+  fetchedTitle?: string;
+  fetchedText?: string;
+  source: 'email_body' | 'attachment';
+  sourceFilename?: string;
+}
+
+export interface DeepExecutionStep {
+  stepNumber: number;
+  title: string;
+  whatToDo: string;
+  howToDo: string;
+  evidenceSources: string[]; // e.g., ["Nội dung email", "File: Rubric.docx", "Link: Google Form"]
+  deadline?: string;
+  requiresPersonalData: boolean;
+  assignedSubAgent?: string;
+}
+
+export interface DeepAnalysisPlan {
+  bodyExtractedTasks: string[];
+  hasRelevantFiles: boolean;
+  hasRelevantLinks: boolean;
+  fileAndLinkSummary: string;
+  whatToDoList: string[];
+  howToDoSteps: DeepExecutionStep[];
+  constraintsAndRisks: string[];
+  subAgentRationale: string;
+}
+
+export type DeepPipelineStage =
+  | 'idle'
+  | 'stage1_body'
+  | 'stage2_files_links'
+  | 'stage3_what_how'
+  | 'stage4_spawn_agents'
+  | 'done';
+
 export interface EmailMessage {
   id: string;
   source: 'gmail' | 'imap' | 'manual';
@@ -81,6 +134,8 @@ export interface EmailMessage {
   snippet: string;
   body: string;
   attachments?: EmailAttachment[];
+  extractedLinks?: EmailLink[];
+  deepStage?: DeepPipelineStage;
   isUnread?: boolean;
   status: EmailStatus;
   analysis?: EmailAnalysis;
@@ -104,6 +159,7 @@ export interface EmailAnalysis {
   keyRequirements: string[];
   detectedPersonalDataFields: PersonalDataField[];
   attachmentInsights?: AttachmentInsight[];
+  deepPlan?: DeepAnalysisPlan;
   deepAnalyzed?: boolean;
   analyzedAt: string;
   engineUsed: 'gemini' | 'openai' | 'local-engine';

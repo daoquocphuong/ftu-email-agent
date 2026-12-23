@@ -16,12 +16,14 @@ import {
   getCachedGmailToken,
   parseEmlFile,
 } from '../services/emailService';
+import { extractAllLinksFromEmail, inspectLinkViaBridge } from '../services/linkExtractor';
 import { analyzeEmailAndPlanAgents, executeSubAgentTask } from '../services/llmService';
 import type {
   AppSettings,
   ApprovalRequest,
   AuditLogEntry,
   EmailAttachment,
+  EmailLink,
   EmailMessage,
   FTUStudentProfile,
   SpawnedSubAgent,
@@ -390,6 +392,35 @@ export function useAgentOrchestrator() {
     [updateEmail]
   );
 
+  const extractAndInspectLinks = useCallback(
+    async (emailId: string, body: string, attachments: EmailAttachment[]): Promise<EmailLink[]> => {
+      const discovered = extractAllLinksFromEmail(body, attachments);
+      if (discovered.length === 0) {
+        updateEmail(emailId, (e) => ({ ...e, extractedLinks: [] }));
+        return [];
+      }
+
+      const working = [...discovered];
+      updateEmail(emailId, (e) => ({ ...e, extractedLinks: working }));
+
+      for (let i = 0; i < working.length; i++) {
+        const link = working[i];
+        if (!link.isRelevantToTask) {
+          working[i] = { ...link, fetchStatus: 'unavailable' };
+          continue;
+        }
+        working[i] = { ...link, fetchStatus: 'fetching' };
+        updateEmail(emailId, (e) => ({ ...e, extractedLinks: [...working] }));
+
+        const inspected = await inspectLinkViaBridge(settingsRef.current.imapBridgeUrl, link);
+        working[i] = { ...link, ...inspected };
+        updateEmail(emailId, (e) => ({ ...e, extractedLinks: [...working] }));
+      }
+      return working;
+    },
+    [updateEmail]
+  );
+
   const analyzeAndOrchestrateEmail = useCallback(
     async (emailId: string, options?: { deepMode?: boolean }) => {
       const deepMode = Boolean(options?.deepMode);
@@ -399,37 +430,64 @@ export function useAgentOrchestrator() {
       // Clear old pending approvals for this email if re-running
       setApprovals((prev) => prev.filter((a) => a.emailId !== emailId));
 
+      // STAGE 1: Bóc tách công việc sơ bộ từ nội dung email
       updateEmail(emailId, (e) => ({
         ...e,
         isUnread: false,
         status: 'analyzing',
+        deepStage: deepMode ? 'stage1_body' : 'idle',
         subAgents: [],
       }));
 
       appendAudit({
         actor: 'orchestrator',
-        action: deepMode ? 'Bắt đầu Phân tích CHUYÊN SÂU (+ File đính kèm)' : 'Bắt đầu phân tích Email FTU',
-        detail: deepMode
-          ? `Đang bóc tách ${target.attachments?.length || 0} tệp đính kèm và rà soát sâu công việc, deadline ẩn, quy định trong "${target.subject}".`
-          : `Đang quét công việc, deadline và dữ liệu nhạy cảm trong "${target.subject}".`,
+        action: deepMode
+          ? 'Bước 1/4: Bóc tách công việc từ nội dung Email'
+          : 'Bắt đầu phân tích nhanh Email FTU',
+        detail: `Đang đọc nội dung "${target.subject}" để xác định các đầu việc ban đầu và tham chiếu tới file/link.`,
         emailId,
         severity: 'info',
       });
 
+      await delay(260);
+
       let enrichedTarget = target;
-      if (deepMode && target.attachments && target.attachments.length > 0) {
-        const extractedAtts = await extractAllAttachmentsForEmail(target);
-        enrichedTarget = { ...target, attachments: extractedAtts };
-        const okCount = extractedAtts.filter((a) => a.extractionStatus === 'extracted').length;
+
+      // STAGE 2: Rà soát file đính kèm & đường link liên quan
+      if (deepMode) {
+        updateEmail(emailId, (e) => ({ ...e, deepStage: 'stage2_files_links' }));
+        const extractedAtts =
+          target.attachments && target.attachments.length > 0
+            ? await extractAllAttachmentsForEmail(target)
+            : [];
+
+        const inspectedLinks = await extractAndInspectLinks(emailId, target.body, extractedAtts);
+
+        enrichedTarget = {
+          ...target,
+          attachments: extractedAtts,
+          extractedLinks: inspectedLinks,
+        };
+
+        const okAtts = extractedAtts.filter((a) => a.extractionStatus === 'extracted').length;
+        const relLinks = inspectedLinks.filter((l) => l.isRelevantToTask).length;
         appendAudit({
           actor: 'orchestrator',
-          action: `Đã bóc tách ${okCount}/${extractedAtts.length} tệp đính kèm`,
-          detail: extractedAtts.map((a) => `${a.filename} (${a.extractionStatus})`).join(', '),
+          action: `Bước 2/4: Rà soát ${extractedAtts.length} File & ${inspectedLinks.length} Link`,
+          detail: `Đã bóc tách ${okAtts}/${extractedAtts.length} tệp đính kèm và phát hiện ${relLinks} đường link liên quan đến công việc.`,
           emailId,
-          severity: okCount > 0 ? 'success' : 'warning',
+          severity: okAtts > 0 || relLinks > 0 ? 'success' : 'info',
         });
-      } else {
-        await delay(300);
+
+        // STAGE 3: Phân tích kỹ "Cần làm gì" & "Làm như thế nào"
+        updateEmail(emailId, (e) => ({ ...e, deepStage: 'stage3_what_how' }));
+        appendAudit({
+          actor: 'orchestrator',
+          action: 'Bước 3/4: Tổng hợp phân tích "Cần làm gì & Làm như thế nào"',
+          detail: 'Đang hợp nhất dữ kiện từ Email + File + Link để lập lộ trình thực hiện và chọn các Sub-Agent thực sự cần thiết.',
+          emailId,
+          severity: 'info',
+        });
       }
 
       const { analysis, subAgents } = await analyzeEmailAndPlanAgents(enrichedTarget, settingsRef.current, {
@@ -441,6 +499,8 @@ export function useAgentOrchestrator() {
         updateEmail(emailId, (e) => ({
           ...e,
           attachments: enrichedTarget.attachments,
+          extractedLinks: enrichedTarget.extractedLinks,
+          deepStage: deepMode ? 'done' : 'idle',
           status: 'no_action',
           analysis,
           subAgents: [],
@@ -455,9 +515,11 @@ export function useAgentOrchestrator() {
         return;
       }
 
+      // STAGE 4: Khởi tạo các Sub-Agent cần thiết
       const plannedEmail: EmailMessage = {
         ...enrichedTarget,
         isUnread: false,
+        deepStage: deepMode ? 'stage4_spawn_agents' : 'idle',
         status: 'planned',
         analysis,
         subAgents,
@@ -467,8 +529,10 @@ export function useAgentOrchestrator() {
 
       appendAudit({
         actor: 'orchestrator',
-        action: `Đã sinh ${subAgents.length} Sub-Agent${deepMode ? ' (Chuyên sâu)' : ''}`,
-        detail: `Deadline: ${analysis.deadline.displayText}. Danh sách Agent: ${subAgents
+        action: deepMode
+          ? `Bước 4/4: Khởi tạo ${subAgents.length} Sub-Agent cần thiết`
+          : `Đã sinh ${subAgents.length} Sub-Agent`,
+        detail: `Deadline: ${analysis.deadline.displayText}. Sub-Agents: ${subAgents
           .map((s) => s.name)
           .join(', ')}.`,
         emailId,
@@ -478,8 +542,12 @@ export function useAgentOrchestrator() {
       if (settingsRef.current.autoSpawnAgents && subAgents.length > 0) {
         await runSpawnedSubAgents(plannedEmail, subAgents);
       }
+
+      if (deepMode) {
+        updateEmail(emailId, (e) => ({ ...e, deepStage: 'done' }));
+      }
     },
-    [appendAudit, extractAllAttachmentsForEmail, runSpawnedSubAgents, updateEmail]
+    [appendAudit, extractAllAttachmentsForEmail, extractAndInspectLinks, runSpawnedSubAgents, updateEmail]
   );
 
   const attachFilesToEmail = useCallback(
