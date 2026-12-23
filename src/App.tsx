@@ -55,7 +55,9 @@ export function App() {
     approvals,
     auditLogs,
     isSyncing,
-    syncError,
+    gmailError,
+    imapError,
+    syncSuccess,
     isBatchRunning,
     analyzeAndOrchestrateEmail,
     analyzeAllUnprocessed,
@@ -68,6 +70,7 @@ export function App() {
     disconnectGmail,
     syncImapEmails,
     pushDraftToGmail,
+    clearDemoEmails,
     resetDemoWorkspace,
   } = orchestrator;
 
@@ -877,13 +880,18 @@ export function App() {
           {activeTab === 'settings' && (
             <SettingsView
               settings={settings}
+              defaultFtuEmail={profile.ftuEmail}
               onUpdateSettings={setSettings}
               onConnectGmail={connectAndSyncGmail}
               onDisconnectGmail={disconnectGmail}
               onSyncImap={syncImapEmails}
+              onClearDemoEmails={clearDemoEmails}
               onResetDemo={resetDemoWorkspace}
+              onOpenInbox={() => setActiveTab('workspace')}
               isSyncing={isSyncing}
-              syncError={syncError}
+              gmailError={gmailError}
+              imapError={imapError}
+              syncSuccess={syncSuccess}
             />
           )}
         </div>

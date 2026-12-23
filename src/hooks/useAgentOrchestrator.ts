@@ -45,9 +45,10 @@ export function useAgentOrchestrator() {
   const [profile, setProfile] = useState<FTUStudentProfile>(() =>
     loadJson(STORAGE_KEYS.profile, DEFAULT_STUDENT_PROFILE)
   );
-  const [settings, setSettings] = useState<AppSettings>(() =>
-    loadJson(STORAGE_KEYS.settings, DEFAULT_APP_SETTINGS)
-  );
+  const [settings, setSettingsState] = useState<AppSettings>(() => ({
+    ...DEFAULT_APP_SETTINGS,
+    ...loadJson<Partial<AppSettings>>(STORAGE_KEYS.settings, {}),
+  }));
   const [approvals, setApprovals] = useState<ApprovalRequest[]>(() => loadJson(STORAGE_KEYS.approvals, []));
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() =>
     loadJson(STORAGE_KEYS.auditLogs, [
@@ -62,13 +63,25 @@ export function useAgentOrchestrator() {
     ])
   );
   const [isSyncing, setIsSyncing] = useState(false);
-  const [syncError, setSyncError] = useState<string | null>(null);
+  const [gmailError, setGmailError] = useState<string | null>(null);
+  const [imapError, setImapError] = useState<string | null>(null);
+  const [syncSuccess, setSyncSuccess] = useState<{ source: 'gmail' | 'imap'; count: number; message: string } | null>(
+    null
+  );
   const [isBatchRunning, setIsBatchRunning] = useState(false);
 
   // Refs to access latest state inside async workflows
   const emailsRef = useRef(emails);
   const profileRef = useRef(profile);
   const settingsRef = useRef(settings);
+
+  const setSettings = useCallback((updater: AppSettings | ((prev: AppSettings) => AppSettings)) => {
+    setSettingsState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      settingsRef.current = next;
+      return next;
+    });
+  }, []);
   useEffect(() => {
     emailsRef.current = emails;
     localStorage.setItem(STORAGE_KEYS.emails, JSON.stringify(emails));
@@ -519,19 +532,33 @@ export function useAgentOrchestrator() {
   const connectAndSyncGmail = useCallback(
     async (query = 'in:inbox') => {
       setIsSyncing(true);
-      setSyncError(null);
+      setGmailError(null);
+      setSyncSuccess(null);
       try {
         let token = getCachedGmailToken();
         if (!token) {
-          const auth = await connectGoogleGmailOAuth(settingsRef.current.googleClientId);
+          const auth = await connectGoogleGmailOAuth(
+            settingsRef.current.googleClientId,
+            settingsRef.current.gmailIncludeCompose
+          );
           token = auth.accessToken;
           setSettings((s) => ({ ...s, gmailConnectedEmail: auth.emailAddress }));
         }
-        const fetched = await fetchGmailMessages({ accessToken: token, query, maxResults: 12 });
+        const fetched = await fetchGmailMessages({ accessToken: token, query, maxResults: 15 });
+        let addedCount = 0;
         setEmails((prev) => {
           const existingIds = new Set(prev.map((e) => e.id));
           const uniqueNew = fetched.filter((f) => !existingIds.has(f.id));
+          addedCount = uniqueNew.length;
           return [...uniqueNew, ...prev];
+        });
+        setSyncSuccess({
+          source: 'gmail',
+          count: fetched.length,
+          message:
+            fetched.length === 0
+              ? `Kết nối Gmail thành công (${settingsRef.current.gmailConnectedEmail || 'FTU'}), nhưng bộ lọc "${query}" không khớp email nào. Hãy thử bộ lọc "in:inbox" hoặc để trống.`
+              : `Đồng bộ Gmail thành công! Tìm thấy ${fetched.length} email (${addedCount} email mới thêm vào Hộp thư).`,
         });
         appendAudit({
           actor: 'orchestrator',
@@ -540,34 +567,44 @@ export function useAgentOrchestrator() {
           severity: 'success',
         });
       } catch (err: any) {
-        setSyncError(err?.message || 'Lỗi kết nối Gmail OAuth.');
+        setGmailError(err?.message || 'Lỗi kết nối Gmail OAuth.');
       } finally {
         setIsSyncing(false);
       }
     },
-    [appendAudit]
+    [appendAudit, setSettings]
   );
 
   const disconnectGmail = useCallback(() => {
     clearCachedGmailToken();
+    setGmailError(null);
+    setSyncSuccess(null);
     setSettings((s) => ({ ...s, gmailConnectedEmail: '' }));
-  }, []);
+  }, [setSettings]);
 
   const syncImapEmails = useCallback(
     async (emailAddr: string, appPassword: string) => {
       setIsSyncing(true);
-      setSyncError(null);
+      setImapError(null);
+      setSyncSuccess(null);
       try {
         const fetched = await fetchFromImapBridge({
           bridgeUrl: settingsRef.current.imapBridgeUrl,
           email: emailAddr,
           appPassword,
-          limit: 10,
+          limit: 15,
         });
+        let addedCount = 0;
         setEmails((prev) => {
           const existingIds = new Set(prev.map((e) => e.id));
           const uniqueNew = fetched.filter((f) => !existingIds.has(f.id));
+          addedCount = uniqueNew.length;
           return [...uniqueNew, ...prev];
+        });
+        setSyncSuccess({
+          source: 'imap',
+          count: fetched.length,
+          message: `Đồng bộ IMAP thành công từ ${emailAddr}! Tải về ${fetched.length} email (${addedCount} email mới).`,
         });
         appendAudit({
           actor: 'orchestrator',
@@ -576,13 +613,17 @@ export function useAgentOrchestrator() {
           severity: 'success',
         });
       } catch (err: any) {
-        setSyncError(err?.message || 'Không thể kết nối IMAP Bridge local.');
+        setImapError(err?.message || 'Không thể kết nối IMAP Bridge local.');
       } finally {
         setIsSyncing(false);
       }
     },
     [appendAudit]
   );
+
+  const clearDemoEmails = useCallback(() => {
+    setEmails((prev) => prev.filter((e) => e.source !== 'demo'));
+  }, []);
 
   const pushDraftToGmail = useCallback(
     async (to: string, subject: string, body: string) => {
@@ -626,7 +667,9 @@ export function useAgentOrchestrator() {
     approvals,
     auditLogs,
     isSyncing,
-    syncError,
+    gmailError,
+    imapError,
+    syncSuccess,
     isBatchRunning,
     analyzeAndOrchestrateEmail,
     analyzeAllUnprocessed,
@@ -639,6 +682,7 @@ export function useAgentOrchestrator() {
     disconnectGmail,
     syncImapEmails,
     pushDraftToGmail,
+    clearDemoEmails,
     resetDemoWorkspace,
   };
 }

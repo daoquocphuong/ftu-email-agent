@@ -1,42 +1,23 @@
 """
-Optional Local Python IMAP Bridge for FTU Email AI Agent (@ftu.edu.vn).
-Allows reading FTU Gmail inbox using Google App Password via IMAP
-without needing Google Cloud OAuth Client ID setup.
+Local Python IMAP Bridge for FTU Email AI Agent (@ftu.edu.vn).
+Works out-of-the-box with ZERO pip installs using Python 3 standard library!
 
-Run locally:
-    pip install -r requirements.txt
-    uvicorn imap_bridge:app --host 127.0.0.1 --port 8000 --reload
+Run directly:
+    python backend/imap_bridge.py
+
+(Also supports `uvicorn imap_bridge:app --host 127.0.0.1 --port 8000` if FastAPI is installed.)
 """
 
 from __future__ import annotations
 
 import email
 import imaplib
+import json
+import re
 from email.header import decode_header
 from email.utils import parseaddr, parsedate_to_datetime
-from typing import List
-
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-
-app = FastAPI(title="FTU Email IMAP Bridge", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["POST", "GET"],
-    allow_headers=["*"],
-)
-
-
-class ImapFetchRequest(BaseModel):
-    email: str
-    app_password: str
-    imap_host: str = "imap.gmail.com"
-    folder: str = "INBOX"
-    limit: int = 10
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List
 
 
 def _decode_mime_str(value: str | None) -> str:
@@ -50,6 +31,13 @@ def _decode_mime_str(value: str | None) -> str:
         else:
             decoded.append(str(part))
     return "".join(decoded)
+
+
+def _strip_html(html_text: str) -> str:
+    text = re.sub(r"<style[^>]*>[\s\S]*?</style>", " ", html_text, flags=re.I)
+    text = re.sub(r"<script[^>]*>[\s\S]*?</script>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _extract_body(msg: email.message.Message) -> str:
@@ -67,34 +55,42 @@ def _extract_body(msg: email.message.Message) -> str:
                 payload = part.get_payload(decode=True)
                 if payload:
                     charset = part.get_content_charset() or "utf-8"
-                    return payload.decode(charset, errors="replace").strip()
+                    return _strip_html(payload.decode(charset, errors="replace"))
     else:
         payload = msg.get_payload(decode=True)
         if payload:
             charset = msg.get_content_charset() or "utf-8"
-            return payload.decode(charset, errors="replace").strip()
+            raw = payload.decode(charset, errors="replace").strip()
+            return _strip_html(raw) if msg.get_content_type() == "text/html" else raw
     return ""
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "service": "ftu-email-imap-bridge"}
+def fetch_imap_emails_core(
+    email_addr: str,
+    app_password: str,
+    imap_host: str = "imap.gmail.com",
+    folder: str = "INBOX",
+    limit: int = 12,
+) -> Dict[str, Any]:
+    clean_email = email_addr.strip()
+    clean_pass = re.sub(r"\s+", "", app_password).strip()
+    if not clean_email or not clean_pass:
+        raise ValueError("Vui lòng nhập đầy đủ Email FTU và Gmail App Password (16 ký tự).")
 
-
-@app.post("/api/imap/fetch")
-def fetch_imap_emails(req: ImapFetchRequest):
     mail = None
     try:
-        mail = imaplib.IMAP4_SSL(req.imap_host)
-        mail.login(req.email.strip(), req.app_password.strip())
-        mail.select(req.folder)
+        mail = imaplib.IMAP4_SSL(imap_host, 993)
+        mail.login(clean_email, clean_pass)
+        sel_status, _ = mail.select(folder, readonly=True)
+        if sel_status != "OK":
+            raise RuntimeError(f"Không thể mở thư mục {folder} trên máy chủ IMAP.")
 
         status, messages = mail.search(None, "ALL")
         if status != "OK":
-            raise HTTPException(status_code=500, detail="Không thể truy vấn danh sách email từ IMAP.")
+            raise RuntimeError("Không thể truy vấn danh sách email từ IMAP.")
 
         ids = messages[0].split()
-        latest_ids = list(reversed(ids[-max(1, min(req.limit, 30)) :]))
+        latest_ids = list(reversed(ids[-max(1, min(limit, 30)) :]))
 
         results = []
         for msg_id in latest_ids:
@@ -118,7 +114,7 @@ def fetch_imap_emails(req: ImapFetchRequest):
                     "id": f"imap-{msg_id.decode('utf-8', errors='ignore')}",
                     "from_name": from_name or from_email,
                     "from_email": from_email,
-                    "to_email": _decode_mime_str(parsed.get("To")) or req.email,
+                    "to_email": _decode_mime_str(parsed.get("To")) or clean_email,
                     "subject": subject,
                     "received_at": received_at,
                     "body": body,
@@ -127,12 +123,83 @@ def fetch_imap_emails(req: ImapFetchRequest):
 
         return {"count": len(results), "emails": results}
     except imaplib.IMAP4.error as exc:
-        raise HTTPException(status_code=401, detail=f"Đăng nhập IMAP thất bại: {exc}") from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Lỗi IMAP Bridge: {exc}") from exc
+        err_text = str(exc)
+        hint = (
+            "Đăng nhập IMAP thất bại! Hãy kiểm tra: "
+            "(1) Phải dùng Gmail App Password 16 ký tự (tạo tại myaccount.google.com/apppasswords, không dùng mật khẩu thường); "
+            "(2) Đã bật IMAP trong Cài đặt Gmail (Settings -> Forwarding and POP/IMAP -> Enable IMAP). "
+            f"Chi tiết từ Google: {err_text}"
+        )
+        raise PermissionError(hint) from exc
     finally:
         if mail is not None:
             try:
                 mail.logout()
             except Exception:
                 pass
+
+
+class ImapBridgeHandler(BaseHTTPRequestHandler):
+    def _send_cors_headers(self):
+        origin = self.headers.get("Origin") or "*"
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _send_json(self, status_code: int, payload: Dict[str, Any]):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path.rstrip("/") in ("", "/health"):
+            self._send_json(200, {"status": "ok", "service": "ftu-email-imap-bridge (stdlib)"})
+        else:
+            self._send_json(404, {"detail": "Not found"})
+
+    def do_POST(self):
+        if self.path.rstrip("/") != "/api/imap/fetch":
+            self._send_json(404, {"detail": "Endpoint not found"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            req = json.loads(raw or "{}")
+            data = fetch_imap_emails_core(
+                email_addr=req.get("email", ""),
+                app_password=req.get("app_password", ""),
+                imap_host=req.get("imap_host", "imap.gmail.com"),
+                folder=req.get("folder", "INBOX"),
+                limit=int(req.get("limit", 12)),
+            )
+            self._send_json(200, data)
+        except PermissionError as exc:
+            self._send_json(401, {"detail": str(exc)})
+        except ValueError as exc:
+            self._send_json(400, {"detail": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"detail": f"Lỗi IMAP Bridge: {exc}"})
+
+    def log_message(self, format: str, *args: Any) -> None:
+        print(f"[IMAP Bridge] {self.address_string()} - {format % args}")
+
+
+def run_stdlib_server(host: str = "127.0.0.1", port: int = 8000):
+    server = ThreadingHTTPServer((host, port), ImapBridgeHandler)
+    print(f"FTU Email IMAP Bridge dang chay tai http://{host}:{port} (Ctrl+C de dung)")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    run_stdlib_server()

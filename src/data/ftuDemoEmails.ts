@@ -23,7 +23,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   openaiModel: 'gpt-4o-mini',
   googleClientId: '',
   gmailConnectedEmail: '',
-  imapBridgeUrl: 'http://localhost:8000',
+  gmailIncludeCompose: false,
+  imapBridgeUrl: 'http://127.0.0.1:8000',
+  imapEmail: '',
   autoSpawnAgents: true,
   strictPiiApproval: true,
 };

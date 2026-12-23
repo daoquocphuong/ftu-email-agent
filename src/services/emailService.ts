@@ -8,7 +8,13 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
-            callback: (response: { access_token?: string; error?: string }) => void;
+            callback: (response: {
+              access_token?: string;
+              error?: string;
+              error_description?: string;
+              scope?: string;
+            }) => void;
+            error_callback?: (error: { type?: string; message?: string }) => void;
           }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
         };
       };
@@ -24,6 +30,61 @@ export function getCachedGmailToken(): string | null {
 
 export function clearCachedGmailToken() {
   cachedAccessToken = null;
+}
+
+export function isGisReady(): boolean {
+  return Boolean(window.google?.accounts?.oauth2);
+}
+
+async function ensureGisLoaded(): Promise<void> {
+  if (window.google?.accounts?.oauth2) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src*="accounts.google.com/gsi/client"]'
+    );
+    const timeout = setTimeout(() => {
+      reject(
+        new Error(
+          'Không thể tải thư viện Google Sign-In (accounts.google.com/gsi/client). Kiểm tra mạng, VPN hoặc trình chặn quảng cáo (AdBlock/Brave Shields).'
+        )
+      );
+    }, 8000);
+
+    const check = () => {
+      if (window.google?.accounts?.oauth2) {
+        clearTimeout(timeout);
+        resolve();
+      }
+    };
+
+    if (existing) {
+      const interval = setInterval(() => {
+        if (window.google?.accounts?.oauth2) {
+          clearInterval(interval);
+          clearTimeout(timeout);
+          resolve();
+        }
+      }, 200);
+      existing.addEventListener('error', () => {
+        clearInterval(interval);
+        clearTimeout(timeout);
+        reject(new Error('Trình duyệt đã chặn tải Google Identity Services (gsi/client).'));
+      });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = check;
+    script.onerror = () => {
+      clearTimeout(timeout);
+      reject(new Error('Không thể tải Google Identity Services (gsi/client).'));
+    };
+    document.head.appendChild(script);
+  });
 }
 
 function decodeBase64Url(input: string): string {
@@ -58,7 +119,11 @@ function extractBodyFromPayload(payload: any): string {
     const htmlPart = payload.parts.find((p: any) => p.mimeType === 'text/html' && p.body?.data);
     if (htmlPart) {
       const html = decodeBase64Url(htmlPart.body.data);
-      return html.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      return html
+        .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
     }
     for (const part of payload.parts) {
       const nested = extractBodyFromPayload(part);
@@ -76,27 +141,128 @@ function parseFromHeader(raw: string): { name: string; email: string } {
   return { name: raw.trim(), email: raw.trim() };
 }
 
-export async function connectGoogleGmailOAuth(clientId: string): Promise<{ accessToken: string; emailAddress: string }> {
-  if (!clientId.trim()) {
-    throw new Error('Vui lòng nhập Google OAuth Client ID trong phần Cài đặt trước khi kết nối.');
-  }
-  if (!window.google?.accounts?.oauth2) {
-    throw new Error('Google Identity Services chưa tải xong. Vui lòng kiểm tra kết nối mạng và tải lại trang.');
+async function parseGoogleApiError(res: Response, fallbackLabel: string): Promise<string> {
+  let detail = '';
+  try {
+    const json = await res.json();
+    detail = json?.error?.message || json?.error_description || JSON.stringify(json);
+  } catch {
+    try {
+      detail = await res.text();
+    } catch {
+      detail = '';
+    }
   }
 
+  const lower = detail.toLowerCase();
+  if (res.status === 401) {
+    clearCachedGmailToken();
+    return `Phiên đăng nhập Gmail đã hết hạn (401). Hãy bấm "Đăng nhập & Đồng bộ Gmail FTU" để kết nối lại. (${detail})`;
+  }
+  if (lower.includes('has not been used in project') || lower.includes('disabled')) {
+    return `Gmail API chưa được bật trong Google Cloud Project của bạn! Hãy vào Google Cloud Console → APIs & Services → Library → tìm "Gmail API" và bấm Enable. Chi tiết: ${detail}`;
+  }
+  if (lower.includes('insufficient') || lower.includes('scope')) {
+    clearCachedGmailToken();
+    return `Tài khoản chưa cấp đủ quyền đọc Gmail (scope). Hãy đăng nhập lại và nhớ tích chọn ô cấp quyền đọc email trên popup Google! Chi tiết: ${detail}`;
+  }
+  return `${fallbackLabel} (HTTP ${res.status})${detail ? `: ${detail}` : ''}`;
+}
+
+export async function connectGoogleGmailOAuth(
+  clientId: string,
+  includeComposeScope = false
+): Promise<{ accessToken: string; emailAddress: string }> {
+  const cleanedId = clientId.trim();
+  if (!cleanedId) {
+    throw new Error('Vui lòng nhập Google OAuth Client ID trước khi kết nối.');
+  }
+  if (!cleanedId.endsWith('.apps.googleusercontent.com')) {
+    throw new Error(
+      'Client ID không đúng định dạng! Google OAuth Client ID phải kết thúc bằng ".apps.googleusercontent.com" (không phải Client Secret hay API Key).'
+    );
+  }
+
+  await ensureGisLoaded();
+
+  const scopes = includeComposeScope
+    ? 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose'
+    : 'https://www.googleapis.com/auth/gmail.readonly';
+
+  const currentOrigin = window.location.origin;
+
   const accessToken = await new Promise<string>((resolve, reject) => {
-    const tokenClient = window.google!.accounts!.oauth2!.initTokenClient({
-      client_id: clientId.trim(),
-      scope: 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose',
-      callback: (resp) => {
-        if (resp.error || !resp.access_token) {
-          reject(new Error(resp.error || 'Người dùng đã hủy đăng nhập Google OAuth.'));
-          return;
-        }
-        resolve(resp.access_token);
-      },
-    });
-    tokenClient.requestAccessToken({ prompt: 'consent' });
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+
+    const timer = setTimeout(() => {
+      finish(() =>
+        reject(
+          new Error(
+            `Quá thời gian chờ đăng nhập Google (90s). Kiểm tra xem trình duyệt có chặn popup không và đảm bảo Authorized JavaScript origins trên Google Cloud đã thêm chính xác "${currentOrigin}".`
+          )
+        )
+      );
+    }, 90000);
+
+    try {
+      const tokenClient = window.google!.accounts!.oauth2!.initTokenClient({
+        client_id: cleanedId,
+        scope: scopes,
+        callback: (resp) => {
+          if (resp.error || !resp.access_token) {
+            const errCode = resp.error || 'unknown';
+            let hint = resp.error_description || '';
+            if (errCode === 'access_denied') {
+              hint =
+                'Google từ chối truy cập: hãy kiểm tra đã thêm email @ftu.edu.vn vào mục Test Users trong OAuth Consent Screen, hoặc quản trị viên FTU đang chặn ứng dụng chưa xác minh (khi đó hãy dùng Cầu nối Python IMAP bên dưới).';
+            }
+            finish(() =>
+              reject(new Error(`Google OAuth trả về lỗi "${errCode}". ${hint}`.trim()))
+            );
+            return;
+          }
+          finish(() => resolve(resp.access_token!));
+        },
+        error_callback: (err) => {
+          const type = err?.type || 'popup_error';
+          if (type === 'popup_failed_to_open') {
+            finish(() =>
+              reject(
+                new Error(
+                  'Trình duyệt đã chặn cửa sổ popup đăng nhập Google! Hãy cho phép Pop-ups cho trang này rồi bấm lại.'
+                )
+              )
+            );
+          } else if (type === 'popup_closed') {
+            finish(() =>
+              reject(
+                new Error(
+                  `Cửa sổ đăng nhập Google đã bị đóng trước khi hoàn tất. Nếu popup báo "origin_mismatch" hoặc "400 invalid_request", hãy thêm chính xác origin "${currentOrigin}" (KHÔNG có dấu / hoặc đường dẫn phía sau) vào Authorized JavaScript origins trên Google Cloud Console.`
+                )
+              )
+            );
+          } else {
+            finish(() =>
+              reject(
+                new Error(
+                  `Lỗi popup Google OAuth (${type}): ${err?.message || 'Kiểm tra Client ID và Authorized JavaScript origins.'}`
+                )
+              )
+            );
+          }
+        },
+      });
+
+      tokenClient.requestAccessToken({ prompt: 'select_account consent' });
+    } catch (e: any) {
+      finish(() => reject(new Error(`Không thể khởi tạo Google OAuth Client: ${e?.message || e}`)));
+    }
   });
 
   cachedAccessToken = accessToken;
@@ -105,7 +271,7 @@ export async function connectGoogleGmailOAuth(clientId: string): Promise<{ acces
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!profileRes.ok) {
-    throw new Error('Không thể đọc thông tin tài khoản Gmail. Kiểm tra lại Gmail API đã bật trên Google Cloud chưa.');
+    throw new Error(await parseGoogleApiError(profileRes, 'Không thể đọc thông tin tài khoản Gmail'));
   }
   const profileJson = await profileRes.json();
   return {
@@ -129,7 +295,7 @@ export async function fetchGmailMessages(params: {
     }
   );
   if (!listRes.ok) {
-    throw new Error(`Lỗi khi tải danh sách email Gmail (${listRes.status}).`);
+    throw new Error(await parseGoogleApiError(listRes, 'Lỗi khi tải danh sách email Gmail'));
   }
   const listData = await listRes.json();
   const messages: Array<{ id: string }> = listData.messages || [];
@@ -204,10 +370,32 @@ export async function createGmailDraft(params: {
   });
 
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Không thể tạo Gmail Draft (${res.status}): ${errText}`);
+    throw new Error(await parseGoogleApiError(res, 'Không thể tạo Gmail Draft'));
   }
   return res.json();
+}
+
+export async function checkImapBridgeHealth(bridgeUrl: string): Promise<{ ok: boolean; message: string }> {
+  const baseUrl = bridgeUrl.trim().replace(/\/$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/health`, { method: 'GET' });
+    if (!res.ok) {
+      return { ok: false, message: `Bridge phản hồi lỗi HTTP ${res.status}.` };
+    }
+    const data = await res.json();
+    return {
+      ok: true,
+      message: `Đã kết nối IMAP Bridge (${data.service || 'OK'}) tại ${baseUrl}.`,
+    };
+  } catch {
+    const isHttps = window.location.protocol === 'https:';
+    return {
+      ok: false,
+      message: isHttps
+        ? `Không kết nối được tới ${baseUrl}. Hãy đảm bảo bạn đã chạy "python backend/imap_bridge.py" trên máy (lưu ý: nếu trình duyệt chặn HTTPS → HTTP localhost, hãy mở bản cục bộ http://localhost:5173 hoặc dùng Gmail OAuth).`
+        : `Không kết nối được tới ${baseUrl}. Hãy mở terminal và chạy: python backend/imap_bridge.py`,
+    };
+  }
 }
 
 export async function fetchFromImapBridge(params: {
@@ -216,19 +404,38 @@ export async function fetchFromImapBridge(params: {
   appPassword: string;
   limit?: number;
 }): Promise<EmailMessage[]> {
-  const baseUrl = params.bridgeUrl.replace(/\/$/, '');
-  const res = await fetch(`${baseUrl}/api/imap/fetch`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      email: params.email,
-      app_password: params.appPassword,
-      limit: params.limit || 10,
-    }),
-  });
+  const baseUrl = params.bridgeUrl.trim().replace(/\/$/, '');
+  const cleanPass = params.appPassword.replace(/\s+/g, '').trim();
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/imap/fetch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: params.email.trim(),
+        app_password: cleanPass,
+        limit: params.limit || 12,
+      }),
+    });
+  } catch {
+    const isHttps = window.location.protocol === 'https:';
+    throw new Error(
+      isHttps
+        ? `Không thể gọi tới IMAP Bridge (${baseUrl}) từ trang HTTPS. Hãy chạy "python backend/imap_bridge.py" trên máy và mở trang ở chế độ cục bộ (http://localhost:5173), hoặc dùng Gmail OAuth 2.0 ở Mục 2.`
+        : `Không thể kết nối tới IMAP Bridge tại ${baseUrl}. Bạn chưa khởi chạy cầu nối Python — hãy chạy lệnh: python backend/imap_bridge.py`
+    );
+  }
+
   if (!res.ok) {
-    const msg = await res.text();
-    throw new Error(`Lỗi kết nối IMAP Bridge (${res.status}): ${msg}`);
+    let detail = '';
+    try {
+      const json = await res.json();
+      detail = json.detail || JSON.stringify(json);
+    } catch {
+      detail = await res.text();
+    }
+    throw new Error(`Lỗi IMAP Bridge (${res.status}): ${detail}`);
   }
   const data = await res.json();
   return (data.emails || []).map((e: any, idx: number) => ({

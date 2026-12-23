@@ -170,7 +170,9 @@ export interface AppSettings {
   openaiModel: string;
   googleClientId: string;
   gmailConnectedEmail: string;
+  gmailIncludeCompose: boolean;
   imapBridgeUrl: string;
+  imapEmail: string;
   autoSpawnAgents: boolean;
   strictPiiApproval: boolean;
 }
